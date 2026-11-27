@@ -388,16 +388,13 @@ impl RebuildRun {
             editor: None,
             notes: notes.clone(),
             feed: feed.clone(),
-            assets: false,
             usage: Some(UsageClock { root: root.clone(), since: Instant::now() }),
             self_check: None,
             reset_progress_after_notes: false,
             taken_in_turn: Vec::new(),
-            keys: hub.keys.clone(),
             kept_checks: Mutex::default(),
         };
         let r2 = running.clone();
-        let key_store = hub.keys.clone();
         std::thread::Builder::new()
             .name("rebuild".into())
             .spawn(move || {
@@ -406,10 +403,7 @@ impl RebuildRun {
                 // A clone can run for hours: keep the computer from sleeping until it ends.
                 let awake = craft_anything_platform::keep_awake();
                 let _here = self_check::BuildingHere::new(&ws.root);
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    ctx.load_asset_keys(&key_store);
-                    ctx.run(&mut ws, entry, api, extractor, kept_without_api, &opts)
-                }));
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ctx.run(&mut ws, entry, api, extractor, kept_without_api, &opts)));
                 let (ok, message, paused) = run_outcome(result, &mut ws);
                 ctx.record_usage(None);
                 // The CLI can exit as soon as it sees completion: release the helper while its
@@ -603,9 +597,6 @@ struct Worker {
     editor: Option<PathBuf>,
     notes: Arc<Mutex<Vec<Note>>>,
     feed: Arc<Mutex<feed::FeedLog>>,
-    /// An asset provider's key is set up, so the builder can generate pictures and 3D models if the
-    /// project allows it.
-    assets: bool,
     /// Where this run adds its working time, tokens and cost (`None` in tests that don't build).
     usage: Option<UsageClock>,
     /// The kind and bar the builder's own checks (`rebuild_check`) are judged by, once known.
@@ -615,8 +606,6 @@ struct Worker {
     /// Notes the builder's hook took during the turn under way. If that turn ends with its
     /// conversation lost or too long, they go to the new one (review of #2043).
     taken_in_turn: Vec<Note>,
-    /// The backends' stored keys, for an agent CLI that asks the host to authenticate (Devin).
-    keys: crate::keys::KeyStore,
     /// The last check round in which everything worked, kept while nothing it looks at changes.
     kept_checks: Mutex<kept_check::KeptChecks>,
 }
@@ -651,32 +640,32 @@ fn emit_event(feed: &Mutex<feed::FeedLog>, tx: &Sender<RunEvent>, wake: &Wake, e
     wake.call();
 }
 
-/// The sessions saved Claude Code `--resume`/`-r` arguments name, in order.
+/// The sessions saved extra arguments name as the one to continue (OpenCode's `--session`/`-s`).
 fn configured_resumes(args: &[String]) -> Vec<&str> {
     let mut out = Vec::new();
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
-        if arg == "--resume" || arg == "-r" {
+        if arg == "--session" || arg == "-s" {
             if let Some(id) = rest.next() {
                 out.push(id.as_str());
             }
-        } else if let Some(id) = arg.strip_prefix("--resume=") {
+        } else if let Some(id) = arg.strip_prefix("--session=").or_else(|| arg.strip_prefix("-s=")) {
             out.push(id);
         }
     }
     out
 }
 
-/// Whether saved Claude Code arguments ask for the most recent conversation (`-c`/`--continue`).
+/// Whether saved extra arguments ask for the most recent conversation (`-c`/`--continue`).
 fn configured_continues(args: &[String]) -> bool {
     args.iter().any(|a| a == "--continue" || a == "-c")
 }
 
-/// Refuse saved Claude Code arguments that would continue the project's Deep session in Clean
-/// room: a `--resume` of its id or a `--continue`/`-c` of the latest conversation bypasses the
-/// mode filter and carries what that session read.
+/// Refuse saved extra arguments that would continue the project's Deep session in Clean room: a
+/// `--session` of its id or a `--continue`/`-c` of the latest conversation bypasses the mode
+/// filter and carries what that session read.
 fn refuse_deep_session_reuse_in_clean_room(ws: &Workspace, model: &str, args: &[String], deep: bool) -> Result<(), ToolError> {
-    if deep || !crate::cli_agents::adapter_for(model).ids().contains(&"claude-code") {
+    if deep || !crate::cli_agents::adapter_for(model).ids().contains(&"opencode") {
         return Ok(());
     }
     let Some(saved) = ws.manifest.agent_session_for(model).filter(|_| ws.manifest.agent_session_deep.unwrap_or(true)) else {
@@ -685,16 +674,16 @@ fn refuse_deep_session_reuse_in_clean_room(ws: &Workspace, model: &str, args: &[
     if configured_resumes(args).contains(&saved) {
         return Err(ToolError::new(
             ErrorCode::BadSettings,
-            format!("The saved Claude Code arguments resume session {saved}, which was saved in Deep mode, so this Clean room run is refused: that session may have read inside the original."),
+            format!("The saved OpenCode arguments continue session {saved}, which was saved in Deep mode, so this Clean room run is refused: that session may have read inside the original."),
         )
-        .with_remediation(format!("Remove `--resume {saved}` from the Claude Code backend's extra arguments (config.toml), or run this in Deep mode.")));
+        .with_remediation(format!("Remove `--session {saved}` from the OpenCode backend's extra arguments (config.toml), or run this in Deep mode.")));
     }
     if configured_continues(args) {
         return Err(ToolError::new(
             ErrorCode::BadSettings,
-            "The saved Claude Code arguments continue the most recent conversation, which may be this project's Deep session, so this Clean room run is refused: that session may have read inside the original.",
+            "The saved OpenCode arguments continue the most recent conversation, which may be this project's Deep session, so this Clean room run is refused: that session may have read inside the original.",
         )
-        .with_remediation("Remove `--continue`/`-c` from the Claude Code backend's extra arguments (config.toml), or run this in Deep mode."));
+        .with_remediation("Remove `--continue`/`-c` from the OpenCode backend's extra arguments (config.toml), or run this in Deep mode."));
     }
     Ok(())
 }
@@ -709,9 +698,9 @@ impl Worker {
         clock.since = Instant::now();
         let saved = ProjectUsage::update(&clock.root, |u| {
             u.work_ms = u.work_ms.saturating_add(ms);
-            if let Some(AgentEvent::TurnDone { input_tokens, output_tokens, tokens_unknown, cost_usd, cost_is_estimate, .. }) = turn {
+            if let Some(AgentEvent::TurnDone { input_tokens, output_tokens, tokens_unknown, .. }) = turn {
                 u.tokens_incomplete |= *tokens_unknown;
-                u.add_turn(*input_tokens, *output_tokens, *cost_usd, *cost_is_estimate);
+                u.add_turn(*input_tokens, *output_tokens);
             }
         });
         if let Err(e) = saved {
@@ -741,21 +730,6 @@ impl Worker {
         let result = self.engine.call(tool, params, opts);
         self.emit(RunEvent::Agent(AgentEvent::ToolFinished { call_id, tool: tool.to_string(), ok: result.is_ok(), summary: String::new(), evidence_id: None }));
         result
-    }
-
-    /// An API backend's builder runs its tools in this session, not in a tool server that loads the
-    /// keys itself (#923). Read on the worker because the keychain can block, and for each run so a
-    /// key saved outside the app since the last one counts. They're shared with the app's engine
-    /// and the runs beside it, so a key saved or removed in any of them updates all
-    /// ([`Engine::load_asset_keys`]), and keys read before a change can't land after it. What the
-    /// brief says about assets comes from the same read, so the two agree.
-    fn load_asset_keys(&mut self, store: &crate::KeyStore) {
-        let mut session = self.engine.session();
-        session.label("Load the asset keys");
-        let providers = session.ext.get::<craft_anything_engines::assets::AssetProviders>().map(|p| p.as_ref().clone()).unwrap_or_default();
-        let keys = self.engine.load_asset_keys(&mut session, || crate::keys::asset_keys(store, &providers));
-        // The brief offers the built-in models, so a key for another provider doesn't count.
-        self.assets = craft_anything_engines::assets::AssetProviders::built_in().ids().into_iter().any(|id| keys.get(id).is_some());
     }
 
     /// The engine whose session the app shows: the app's, beside a run with an engine of its own.
@@ -864,8 +838,6 @@ impl Worker {
             deep,
             targets,
             logs: Some(crate::failure_log::dir_in(&config_dir)),
-            key: crate::cli_agents::acp::key_for(&self.keys, &entry.config.model, &entry.config.name, entry.config.kind),
-            cost_totals: Some(crate::cli_agents::claude_cost::path_in(&config_dir)),
             resume: ws.manifest.agent_session_for_mode(&entry.config.model, deep).map(str::to_string),
             preamble: Some(
                 "You work inside Craft Anything for a person who doesn't code. The message below is your task.
@@ -905,28 +877,19 @@ impl Worker {
             let_ghidra_run_again(&ws.root, opts.asked);
         }
         // Fail before any work when the agent's tools are missing or it can't sign in.
-        let remote_host = entry.config.ssh_host.as_deref().map(str::trim).filter(|h| !h.is_empty());
-        let remote = remote_host.is_some();
         if api.is_none() {
             let adapter = opts.adapters.for_backend(&entry.config.model, &entry.options);
-            if let Some(host) = remote_host {
-                adapter.check_remote_tool_server(host, &self.stop)?;
-                // The settings check may be slow (one ssh read), so it follows the run's stop.
-                let stop = crate::model::Stop::for_tool(self.stop.clone());
-                adapter.check_remote_options(&entry.options, host, &stop)?;
-            } else {
-                crate::cli_agents::check_builder_tools(adapter.as_ref(), &entry.config.model, &entry.options, &ws.root, &self.stop)?;
-                let program = crate::cli_agents::program_of(&entry.config, &entry.options)?;
-                // A saved path that's gone (an update moved it) or would start the wrong app runs another program: say which (#721).
-                if let Some(saved) = crate::cli_agents::replaced_program(&entry.options, &program) {
-                    self.emit(RunEvent::Agent(AgentEvent::Status {
-                        text: format!("Settings → AI names {saved}, but {program} runs instead. To use a different one, choose it in Settings → AI."),
-                    }));
-                }
-                if adapter.signed_in(&program) == Some(false) {
-                    return Err(ToolError::new(ErrorCode::BadSettings, not_signed_in(&entry.config.model, adapter.signed_in_before()))
-                        .with_remediation(adapter.sign_in_fix().unwrap_or_default()));
-                }
+            crate::cli_agents::check_builder_tools(adapter.as_ref(), &entry.config.model, &entry.options, &ws.root, &self.stop)?;
+            let program = crate::cli_agents::program_of(&entry.config, &entry.options)?;
+            // A saved path that's gone (an update moved it) or would start the wrong app runs another program: say which (#721).
+            if let Some(saved) = crate::cli_agents::replaced_program(&entry.options, &program) {
+                self.emit(RunEvent::Agent(AgentEvent::Status {
+                    text: format!("Settings → AI names {saved}, but {program} runs instead. To use a different one, choose it in Settings → AI."),
+                }));
+            }
+            if adapter.signed_in(&program) == Some(false) {
+                return Err(ToolError::new(ErrorCode::BadSettings, not_signed_in(&entry.config.model, adapter.signed_in_before()))
+                    .with_remediation(adapter.sign_in_fix().unwrap_or_default()));
             }
         }
         self.attach(ws)?;
@@ -946,9 +909,8 @@ impl Worker {
         self.editor = self.find_editor(&ws.manifest.stack)?;
         // A new build whose stack's program is missing would learn so only at its first check,
         // after a whole turn (#1837). A project already in app/ isn't stopped: the person may
-        // have moved it to another stack, which the recorded one doesn't show. An API builder over
-        // SSH builds here, so only a coding agent on the other computer skips it.
-        if !study::tools_run_remotely(remote, api.is_some()) && stacks::toolchain_in(&ws.app_dir()).is_none() {
+        // have moved it to another stack, which the recorded one doesn't show.
+        if stacks::toolchain_in(&ws.app_dir()).is_none() {
             missing_program_stop(&ws.manifest.stack, |p| craft_anything_platform::which(p).is_some())?;
         }
         let api_resumed = api.as_ref().is_some_and(crate::agent::ApiConversation::resumed);
@@ -961,9 +923,7 @@ impl Worker {
                 self.extract(ws, kind, &name, ex)?;
             }
         } else {
-            // An API builder over SSH still calls tools in this process, so only a coding agent
-            // on the other computer has a tool server this one can't hand the program to.
-            self.reopen_target(ws, kind, study::tools_run_remotely(remote, api.is_some()), run_deep)?;
+            self.reopen_target(ws, kind, run_deep)?;
         }
         // A coding agent resumes its own session; our loop resumes its kept transcript.
         let resumable = api.as_ref().is_none_or(crate::agent::ApiConversation::resumed);
@@ -988,7 +948,7 @@ impl Worker {
         // so the builder needs the brief as if it had none.
         let resumed = spec.resume.is_some();
         // A coding agent on this computer whose session the project keeps a copy of (#451).
-        let keeper = (!api_loop && !remote).then(|| opts.adapters.for_backend(&entry.config.model, &entry.options));
+        let keeper = (!api_loop).then(|| opts.adapters.for_backend(&entry.config.model, &entry.options));
         if resumed && let Some(a) = &keeper {
             self.restore_session(ws, a.as_ref());
         }
@@ -1002,9 +962,8 @@ impl Worker {
         // The builder's tool server is started in this run's mode (`--deep` or `--clean-room`).
         let s = self.engine.session();
         let ghidra = s.settings.ghidra_launcher().is_some();
-        let image_model = s.settings.assets.image_model.clone();
         drop(s);
-        let cx = BriefCx { ws, deep, ghidra, editor: self.editor.as_deref(), assets: self.assets, image_model: image_model.as_deref(), sees_pictures };
+        let cx = BriefCx { ws, deep, ghidra, editor: self.editor.as_deref(), sees_pictures };
         // The project's settings as they are now, for an agent that carries on its session.
         let now = || kind.follow_up_sections(&cx).iter().map(|s| format!("\n\n{s}")).collect::<String>() + &pictures_reminder(ws, sees_pictures);
         let mut prompt = match &opts.message {
@@ -1862,8 +1821,8 @@ pub fn builder_backend(cfg: &crate::AiConfig, named: Option<&str>) -> Result<cra
         .or_else(|| cfg.enabled().next())
         .cloned()
         .ok_or_else(|| {
-            ToolError::new(ErrorCode::BadSettings, "Building needs a coding agent (such as Claude Code) or an AI backend with an API key.")
-                .with_remediation("Install a coding agent or add an API key in Settings → AI, then try again.")
+            ToolError::new(ErrorCode::BadSettings, "Building needs a coding agent (such as OpenCode) or a model server.")
+                .with_remediation("Install a coding agent or add a model server in Settings → AI, then try again.")
         })
 }
 

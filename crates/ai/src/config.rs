@@ -1,28 +1,34 @@
-//! The `[ai]` table of `config.toml`: backends, roles, the fallback chain and price overrides.
+//! The `[ai]` table of `config.toml`: backends, roles and the fallback chain.
+//!
+//! Every backend is local: an OpenAI-compatible server on this computer or the network, or an
+//! agent CLI that runs here.
 //!
 //! ```toml
 //! [ai]
-//! fallback_chain = ["Claude", "OpenRouter", "Local Llama"]
+//! fallback_chain = ["Local Llama", "Ollama"]
 //!
 //! [[ai.backends]]
-//! name = "Claude"
-//! kind = "anthropic"
-//! model = "claude-opus-5-5"
+//! name = "Local Llama"
+//! kind = "openai_compatible"
+//! base_url = "http://localhost:8080/v1"
+//! model = "llama-3.3-70b"
 //! effort = "high"
 //! # Conversation trimming budget; does not set the server's context window.
 //! context_tokens = 120000
-//! # For a service that limits requests: wait so that no more than this many are sent a minute.
+//! # For a server that limits requests: wait so that no more than this many are sent a minute.
 //! requests_per_minute = 60
 //! # Which tools a builder on it is offered: auto (the default), lean or full.
 //! tools = "auto"
 //!
-//! [ai.roles]
-//! lead = "Claude"
-//! worker = "Local Llama"
+//! [[ai.backends]]
+//! name = "OpenCode"
+//! kind = "agent_cli"
+//! model = "opencode"
 //!
-//! [ai.prices."my-model"]
-//! input_per_mtok = 1.0
-//! output_per_mtok = 2.0
+//! [ai.roles]
+//! lead = "Local Llama"
+//! worker = "Local Llama"
+//! builder = "OpenCode"
 //! ```
 
 use crate::model::Effort;
@@ -104,15 +110,11 @@ impl ToolList {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BackendOptions {
-    /// Thinking depth (`low`/`medium`/`high`/`xhigh`/`max`) for the Claude API and Claude Code;
-    /// `high` unless set. A model without the level gets the nearest one below it. For an
-    /// OpenAI-style API, `none` to `xhigh` (Gemini: `minimal` to `high`), sent as its reasoning
-    /// level only when set.
+    /// Thinking depth (`low`/`medium`/`high`/`xhigh`/`max`) for a model that takes one; `high`
+    /// unless set. A model without the level gets the nearest one below it. An OpenAI-style API is
+    /// sent `none` to `xhigh` as its reasoning level, and only when set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<Effort>,
-    /// Anthropic server-side fallbacks (default on).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub fallbacks_enabled: Option<bool>,
     /// Force the ReAct text protocol (models without tool calling).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub react_fallback: Option<bool>,
@@ -120,14 +122,12 @@ pub struct BackendOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_turns: Option<u32>,
     /// Input tokens before trimming and summarising the conversation. Omitted or zero uses the
-    /// local/cloud default, fitted to the window the server says it has (`crate::window`): a local
-    /// server's budget becomes three quarters of it, while a window a paid service names ahead of
-    /// time only ever lowers its 150k default (a bigger budget there must be set here). A window a
-    /// server names when it refuses a request is three quarters of it on any backend. This does
-    /// not change the model server's own context window.
+    /// default, fitted to the window the server says it has (`crate::window`): a server's window
+    /// becomes three quarters of it, and so does a window it names when it refuses a request. This
+    /// does not change the model server's own context window.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_tokens: Option<u64>,
-    /// API backends: the most requests to send in a minute, for a service that limits them (120
+    /// API backends: the most requests to send in a minute, for a server that limits them (120
     /// for two a second). Requests wait their turn. Omitted or zero sends them as they come.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requests_per_minute: Option<u32>,
@@ -146,13 +146,6 @@ pub struct BackendOptions {
     /// OpenCode's model variant. Absent means the model's own default thinking depth.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cli_thinking: Option<Effort>,
-    /// Copilot's context tier. Unset keeps the CLI's own choice; token limits depend on the model.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cli_context: Option<CliContext>,
-    /// Copilot's full named reasoning range. Unset falls back to `effort` or the CLI default;
-    /// `none` is an explicit choice, not the absence of an override.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cli_reasoning_effort: Option<CliReasoningEffort>,
     /// Wall-clock limit in seconds for one turn. An agent CLI's whole turn (default: 24 hours for a
     /// builder, which may analyse and build a big game; 30 minutes for questions), or an API
     /// backend's streamed answer, waiting for it to start included (default: five minutes to start,
@@ -160,12 +153,12 @@ pub struct BackendOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
     /// Agent CLIs that speak ACP (`cli_agents::acp::ACP_AGENTS`): chat over it, one agent process
-    /// per conversation (on for Copilot and Grok Build, off for other agents unless set).
+    /// per conversation (off unless set).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acp: Option<bool>,
-    /// Agent CLIs that keep their sign-in, settings and sessions in a folder of their own (Claude
-    /// Code's `CLAUDE_CONFIG_DIR`): the folder to use instead of their usual one, so each AI can be
-    /// another account. `~/` is the home folder; over SSH it's a folder on that computer.
+    /// Agent CLIs that keep their sign-in, settings and sessions in a folder of their own: the
+    /// folder to use instead of their usual one. `~/` is the home folder; over SSH it's a folder on
+    /// that computer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config_dir: Option<String>,
 }
@@ -190,53 +183,6 @@ pub(crate) fn config_dir_in(dir: &str, home: Option<std::path::PathBuf>) -> Opti
     match dir.strip_prefix("~/").or_else(|| dir.strip_prefix("~\\")) {
         Some(rest) => home.map(|h| h.join(rest)),
         None => Some(std::path::PathBuf::from(dir)),
-    }
-}
-
-/// A provider's context tier, not a guessed token count. Copilot reports each model's limits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub enum CliContext {
-    #[serde(rename = "default")]
-    Standard,
-    #[serde(rename = "long_context")]
-    Long,
-}
-
-impl CliContext {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Standard => "default",
-            Self::Long => "long_context",
-        }
-    }
-}
-
-/// The CLI's named reasoning levels; these are not numeric thinking-token budgets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum CliReasoningEffort {
-    None,
-    Minimal,
-    Low,
-    Medium,
-    High,
-    Xhigh,
-    Max,
-}
-
-impl CliReasoningEffort {
-    pub const ALL: &'static [Self] = &[Self::None, Self::Minimal, Self::Low, Self::Medium, Self::High, Self::Xhigh, Self::Max];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Minimal => "minimal",
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
-            Self::Xhigh => "xhigh",
-            Self::Max => "max",
-        }
     }
 }
 
@@ -282,19 +228,6 @@ impl BackendEntry {
     }
 }
 
-/// USD per million tokens.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct Price {
-    pub input_per_mtok: f64,
-    pub output_per_mtok: f64,
-    /// Cache reads; defaults to 10% of input.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_read_per_mtok: Option<f64>,
-    /// Cache writes; defaults to 125% of input.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_write_per_mtok: Option<f64>,
-}
-
 /// The whole AI configuration.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -304,12 +237,6 @@ pub struct AiConfig {
     pub roles: BTreeMap<String, String>,
     /// Backends to try in order when one fails before answering.
     pub fallback_chain: Vec<String>,
-    /// Price overrides by model id.
-    pub prices: BTreeMap<String, Price>,
-    /// This installation's OpenCode Go session id, made on first use and kept with the settings so
-    /// prompt caching survives restarts (and tests stay inside their own settings file).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub install_id: Option<String>,
 }
 
 pub fn role_key(r: Role) -> &'static str {
@@ -423,14 +350,14 @@ mod tests {
     #[test]
     fn the_default_builder_is_the_same_from_the_list_as_from_the_config() {
         use crate::{BackendConfig, BackendKind, Role, default_builder};
-        let b = |name: &str, kind, enabled| BackendConfig { name: name.into(), kind, model: String::new(), base_url: None, ssh_host: None, enabled };
+        let b = |name: &str, kind, enabled| BackendConfig { name: name.into(), kind, model: String::new(), base_url: None, enabled };
         let cases: Vec<(Vec<BackendConfig>, Option<&str>)> = vec![
             (vec![], None),
-            (vec![b("Key", BackendKind::Anthropic, true), b("Claude Code", BackendKind::AgentCli, true)], None),
-            (vec![b("Key", BackendKind::Anthropic, true), b("Claude Code", BackendKind::AgentCli, false)], None),
-            (vec![b("Key", BackendKind::Anthropic, true), b("Claude Code", BackendKind::AgentCli, true)], Some("Key")),
-            (vec![b("Key", BackendKind::Anthropic, false), b("Claude Code", BackendKind::AgentCli, true)], Some("Key")),
-            (vec![b("Local", BackendKind::OpenaiCompatible, true), b("Key", BackendKind::Anthropic, true)], None),
+            (vec![b("Local", BackendKind::OpenaiCompatible, true), b("OpenCode", BackendKind::AgentCli, true)], None),
+            (vec![b("Local", BackendKind::OpenaiCompatible, true), b("OpenCode", BackendKind::AgentCli, false)], None),
+            (vec![b("Local", BackendKind::OpenaiCompatible, true), b("OpenCode", BackendKind::AgentCli, true)], Some("Local")),
+            (vec![b("Local", BackendKind::OpenaiCompatible, false), b("OpenCode", BackendKind::AgentCli, true)], Some("Local")),
+            (vec![b("Local", BackendKind::OpenaiCompatible, true), b("Server", BackendKind::OpenaiCompatible, true)], None),
         ];
         for (list, chosen) in cases {
             let mut cfg = AiConfig::default();
@@ -449,7 +376,7 @@ mod tests {
 
     fn entry(name: &str, kind: BackendKind) -> BackendEntry {
         BackendEntry {
-            config: BackendConfig { name: name.into(), kind, model: String::new(), base_url: None, ssh_host: None, enabled: true },
+            config: BackendConfig { name: name.into(), kind, model: String::new(), base_url: None, enabled: true },
             options: BackendOptions::default(),
         }
     }
@@ -457,16 +384,14 @@ mod tests {
     #[test]
     fn round_trip_through_settings_toml() {
         let mut c = AiConfig::default();
-        let mut a = entry("Claude", BackendKind::Anthropic);
+        let mut a = entry("Local Llama", BackendKind::OpenaiCompatible);
         a.options.effort = Some(Effort::High);
-        a.options.fallbacks_enabled = Some(false);
         a.options.context_tokens = Some(120_000);
         a.options.requests_per_minute = Some(60);
         c.upsert(a);
-        c.upsert(entry("Local", BackendKind::OpenaiCompatible));
-        c.roles.insert("reviewer".into(), "Local".into());
-        c.fallback_chain = vec!["Local".into()];
-        c.prices.insert("m".into(), Price { input_per_mtok: 1.0, output_per_mtok: 2.0, cache_read_per_mtok: None, cache_write_per_mtok: None });
+        c.upsert(entry("Ollama", BackendKind::OpenaiCompatible));
+        c.roles.insert("reviewer".into(), "Ollama".into());
+        c.fallback_chain = vec!["Ollama".into()];
         let mut s = Settings { ai: c.to_table().unwrap(), ..Default::default() };
         let text = toml::to_string_pretty(&s).unwrap();
         s = toml::from_str(&text).unwrap();
@@ -521,18 +446,18 @@ mod tests {
     #[test]
     fn roles_and_chains() {
         let mut c = AiConfig::default();
-        c.upsert(entry("Codex", BackendKind::AgentCli));
-        c.upsert(entry("Claude", BackendKind::Anthropic));
+        c.upsert(entry("OpenCode", BackendKind::AgentCli));
+        c.upsert(entry("Server", BackendKind::OpenaiCompatible));
         c.upsert(entry("Local", BackendKind::OpenaiCompatible));
-        assert_eq!(c.backend_for(Role::Lead).unwrap().config.name, "Claude");
-        assert_eq!(c.backend_for(Role::Worker).unwrap().config.name, "Local");
-        assert_eq!(c.backend_for(Role::Builder).unwrap().config.name, "Codex");
+        assert_eq!(c.backend_for(Role::Lead).unwrap().config.name, "Server");
+        assert_eq!(c.backend_for(Role::Worker).unwrap().config.name, "Server");
+        assert_eq!(c.backend_for(Role::Builder).unwrap().config.name, "OpenCode");
         assert!(c.backend_for(Role::Reviewer).is_none());
         assert!(c.backend_for(Role::Extractor).is_none(), "the extractor only runs when chosen");
         c.roles.insert("lead".into(), "Local".into());
         assert_eq!(c.backend_for(Role::Lead).unwrap().config.name, "Local");
-        c.fallback_chain = vec!["Claude".into(), "Local".into(), "Gone".into()];
-        assert_eq!(c.chain_from("Local"), vec!["Local".to_string(), "Claude".to_string()]);
+        c.fallback_chain = vec!["Server".into(), "Local".into(), "Gone".into()];
+        assert_eq!(c.chain_from("Local"), vec!["Local".to_string(), "Server".to_string()]);
         assert!(c.remove("Local"));
         assert!(c.roles.is_empty());
         assert!(!c.remove("Local"));
@@ -563,7 +488,5 @@ mod tests {
         assert_eq!(one("model = \"x/y\"\ncommand = \"opencode\"\ncli_model = \"z\""), ("opencode".into(), Some("z".into())));
         assert_eq!(one("model = \"my-agent\"\ncommand = \"my-agent-cli\""), ("my-agent".into(), None));
         assert_eq!(one("model = \"claude-code\""), ("claude-code".into(), None));
-        // Maki named by its program runs Maki's own adapter, not `maki <prompt>` (its terminal interface).
-        assert_eq!(one("model = \"anthropic/claude-sonnet-4-6\"\ncommand = \"maki\""), ("maki".into(), Some("anthropic/claude-sonnet-4-6".into())));
     }
 }

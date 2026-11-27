@@ -100,7 +100,7 @@ impl CraftApp {
         // The person's own project keeps its folder's name; anything else is named for what's made.
         let own = draft.folder.as_deref().and_then(Path::file_name).filter(|_| draft.mine);
         let name = own.map_or_else(|| suggest_name(&request, &target), |n| n.to_string_lossy().into_owned());
-        let (projects_dir, budget, generate) = (self.settings.projects_dir(), self.settings.assets.budget(), game && draft.generate_assets);
+        let projects_dir = self.settings.projects_dir();
         // The folder, its records and copies of the pictures are written on a worker (a slow or
         // network drive must not freeze the window); `created` starts the build.
         self.creating = Some(self.jobs.spawn(tr("Create the project"), false, move |_| {
@@ -111,10 +111,9 @@ impl CraftApp {
                 None => Workspace::create(&projects_dir, &name, &request, target),
             };
             let mut ws = created.map_err(|e| e.for_people())?;
-            // A new project starts with the stack, asset budget and builder from Make; a folder
-            // that already held one keeps what the person set there.
-            rebuild::project::apply_new_project_fields(&mut ws, attached, engine.map(|b| b.stack()), budget, generate, draft.ai.as_deref())
-                .map_err(|e| e.for_people())?;
+            // A new project starts with the stack and builder from Make; a folder that already
+            // held one keeps what the person set there.
+            rebuild::project::apply_new_project_fields(&mut ws, attached, engine.map(|b| b.stack()), draft.ai.as_deref()).map_err(|e| e.for_people())?;
             let pictures = ws.add_references(&draft.pictures).err().map(|e| e.message);
             Ok(Done::Created { ws: Box::new(ws), request, backend, pictures, attached })
         }));
@@ -349,11 +348,11 @@ impl CraftApp {
                     clock.saved_again(root, false);
                     finished.push(root.clone());
                 }
-                RunEvent::Agent(AgentEvent::TurnDone { input_tokens, output_tokens, tokens_unknown, cost_usd, cost_is_estimate, .. }) => {
+                RunEvent::Agent(AgentEvent::TurnDone { input_tokens, output_tokens, tokens_unknown, .. }) => {
                     clock.saved_again(root, true);
                     self.session_usage.tokens_incomplete |= *tokens_unknown;
-                    self.session_usage.add_turn(*input_tokens, *output_tokens, *cost_usd, *cost_is_estimate);
-                    self.last_run.entry(root.clone()).or_default().add_turn(*input_tokens, *output_tokens, *tokens_unknown, *cost_usd, *cost_is_estimate);
+                    self.session_usage.add_turn(*input_tokens, *output_tokens);
+                    self.last_run.entry(root.clone()).or_default().add_turn(*input_tokens, *output_tokens, *tokens_unknown);
                 }
                 // A run's first event is its first step: the clock starts there.
                 _ if !clock.working() => clock.saved_again(root, true),
@@ -784,8 +783,6 @@ pub struct Facts {
     pub program: bool,
     /// Pictures of the original to match.
     pub references: usize,
-    /// Generated assets: how many, what they cost.
-    pub assets: (usize, f64),
     /// The builder's open questions, most important first.
     pub open_questions: Vec<String>,
 }
@@ -793,14 +790,11 @@ pub struct Facts {
 impl Facts {
     pub fn read(ws: &Workspace, godot: Option<&Path>, cargo: &CargoEnv) -> Facts {
         let dir = ws.app_dir();
-        let a = ws.assets();
         Facts {
             root: ws.root.clone(),
             site: rebuild::site_dir(&dir).is_some(),
             program: craft_anything_engine::outputs::launch_in(&dir, godot, cargo).is_some(),
             references: ws.references().len(),
-            // Summed from +0.0: an empty f64 `sum()` is -0.0, shown as "$-0.00".
-            assets: (a.len(), a.iter().fold(0.0, |s, x| s + x.cost_usd)),
             open_questions: craft_anything_ai::rebuild::self_check::open_questions(ws).into_iter().map(|u| u.question).collect(),
         }
     }
@@ -843,54 +837,6 @@ impl CraftApp {
         if let Some(f) = facts.filter(|f| self.workspace.as_ref().is_some_and(|w| w.root == f.root)) {
             self.facts = f;
         }
-    }
-
-    /// What "Raise the budget" adds: the default budget from Settings (or $5 when that is 0).
-    pub(crate) fn asset_budget_step(&self) -> f64 {
-        let b = self.settings.assets.budget();
-        if b > 0.0 { b } else { craft_anything_engine::workspace::ASSET_BUDGET_USD }
-    }
-
-    /// Give the open project another [`Self::asset_budget_step`] for generated assets, through
-    /// the project_assets_budget tool.
-    fn raise_asset_budget(&mut self) {
-        let step = self.asset_budget_step();
-        let Some(ws) = self.workspace.as_mut() else { return };
-        // The builder's tools may have changed the manifest; start from what's on disk.
-        let _ = ws.reload();
-        let params = serde_json::json!({"project": ws.root, "budget_usd": (ws.manifest.asset_budget_usd + step).min(10_000.0)});
-        self.act("project_assets_budget", params, tr("Raise the asset budget"));
-    }
-
-    /// After project_assets_budget or project_assets_allow: show the project's new settings.
-    pub(crate) fn assets_changed(&mut self) {
-        if let Some(ws) = self.workspace.as_mut() {
-            let _ = ws.reload();
-        }
-        self.refresh_side_panel();
-    }
-}
-
-/// A game project's generated-assets switch, and "7 · $2.10 of $5.00" once it's on or assets were made.
-fn asset_line(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
-    let t = Tokens::get(ui.ctx());
-    if craft_anything_engines::game::Builder::from_stack(&ws.manifest.stack).is_none() {
-        return;
-    }
-    widgets::caption(ui, "Generated assets");
-    ui.add_space(theme::space::SM);
-    crate::engine_ui::assets_toggle(app, ui, ws.manifest.generate_assets);
-    let (n, spent) = app.facts.assets;
-    if !ws.manifest.generate_assets && n == 0 {
-        return;
-    }
-    ui.add_space(theme::space::SM);
-    let budget = ws.manifest.asset_budget_usd;
-    let amount = trf("{n} · ${spent} of ${budget}", &[("n", &n.to_string()), ("spent", &format!("{spent:.2}")), ("budget", &format!("{budget:.2}"))]);
-    ui.label(RichText::new(amount).font(theme::mono(theme::CODE)).color(if spent >= budget { t.warning } else { t.text_dim }));
-    let step = craft_anything_engines::assets::usd(app.asset_budget_step());
-    if widgets::link(ui, &trf("Raise the budget by {amount}", &[("amount", &step)])).clicked() {
-        app.raise_asset_budget();
     }
 }
 
@@ -1001,13 +947,6 @@ fn side(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
     steps(app, ui, ws);
     ui.add_space(theme::space::LG);
     open_questions(app, ui);
-    if craft_anything_engines::game::Builder::from_stack(&m.stack).is_some() {
-        widgets::card(&t).inner_margin(theme::pad::ROW).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            asset_line(app, ui, ws);
-        });
-        ui.add_space(theme::space::LG);
-    }
     // Everything else there is to do with it: one list, one row each.
     widgets::card(&t).inner_margin(theme::pad::TIGHT).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -1202,21 +1141,6 @@ fn steps(app: &CraftApp, ui: &mut Ui, ws: &Workspace) {
             let time = widgets::stat_row(ui, "Time spent", &u.time_words());
             if u.unreadable {
                 time.on_hover_text(tip());
-            }
-            if let Some(cost) = u.cost() {
-                widgets::stat_row(ui, cost.label, &cost.value).on_hover_text(tip());
-                // Said outright, not only on hover: on a subscription this isn't what they pay.
-                if let Some(note) = cost.note {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(tr(note))
-                                .color(Tokens::get(ui.ctx()).text_faint)
-                                .size(theme::CAPTION)
-                                .line_height(Some(theme::leading(theme::CAPTION))),
-                        )
-                        .wrap(),
-                    );
-                }
             }
             if let Some(usage) = u.tokens() {
                 widgets::stat_row(ui, "Tokens", &usage).on_hover_text(tip());
@@ -2020,7 +1944,7 @@ fn cannot_answer(app: &CraftApp) -> Option<String> {
     let ws = app.workspace.as_ref()?;
     let b = rebuild::question::cannot_answer(&app.backends, ws.manifest.builder.as_deref(), app.builder.as_deref())?;
     Some(trf(
-        "{name} can't be kept to only reading, so it isn't asked questions. Ask with Claude Code, or with an AI that has an API key.",
+        "{name} can't be kept to only reading, so it isn't asked questions. Ask with an agent app that stays in the project, or with a local model server.",
         &[("name", &b.name)],
     ))
 }
@@ -2394,8 +2318,7 @@ mod tests {
             let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
             let engine = Arc::new(craft_anything_engine::Engine::new(craft_anything_engine::testing::session()));
             let mut app = crate::demo::app(engine);
-            let backend =
-                BackendConfig { name: "Agent".into(), kind: BackendKind::AgentCli, model: "claude-code".into(), base_url: None, ssh_host: None, enabled: true };
+            let backend = BackendConfig { name: "Agent".into(), kind: BackendKind::AgentCli, model: "opencode".into(), base_url: None, enabled: true };
             app.backends = vec![backend.clone()];
             let mut cfg = AiConfig::default();
             cfg.upsert(BackendEntry { config: backend, options: Default::default() });
@@ -2601,14 +2524,13 @@ mod tests {
     fn make_start_waits_for_picture_checks() {
         let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
         app.backends.push(craft_anything_ai::BackendConfig {
-            name: "Claude Code".into(),
+            name: "OpenCode".into(),
             kind: craft_anything_ai::BackendKind::AgentCli,
-            model: "claude-code".into(),
+            model: "opencode".into(),
             base_url: None,
-            ssh_host: None,
             enabled: true,
         });
-        app.builder = Some("Claude Code".into());
+        app.builder = Some("OpenCode".into());
         app.state.make.request = "A notes app".into();
         app.pending_make_checks = 1;
         app.start_make();
@@ -2625,14 +2547,13 @@ mod tests {
         let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
         app.settings.projects_dir = Some(d.path().join("projects"));
         app.backends.push(craft_anything_ai::BackendConfig {
-            name: "Claude Code".into(),
+            name: "OpenCode".into(),
             kind: craft_anything_ai::BackendKind::AgentCli,
-            model: "claude-code".into(),
+            model: "opencode".into(),
             base_url: None,
-            ssh_host: None,
             enabled: true,
         });
-        app.builder = Some("Claude Code".into());
+        app.builder = Some("OpenCode".into());
         app.state.make.request = "A notes app".into();
         app.pending_make_checks = 1;
         app.start_make();
@@ -2651,14 +2572,13 @@ mod tests {
         let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
         app.settings.projects_dir = Some(d.path().join("projects"));
         app.backends.push(craft_anything_ai::BackendConfig {
-            name: "Claude Code".into(),
+            name: "OpenCode".into(),
             kind: craft_anything_ai::BackendKind::AgentCli,
-            model: "claude-code".into(),
+            model: "opencode".into(),
             base_url: None,
-            ssh_host: None,
             enabled: true,
         });
-        app.builder = Some("Claude Code".into());
+        app.builder = Some("OpenCode".into());
         app.state.make.request = "A notes app".into();
         app.pending_make_checks = 1;
         app.start_make();
@@ -2725,9 +2645,8 @@ mod tests {
 
     #[test]
     fn a_fix_that_names_a_command_offers_it() {
-        let hint = craft_anything_ai::cli_agents::sign_in_hint("Not logged in").unwrap();
-        assert_eq!(command_in(&hint), Some("claude auth login"));
-        assert_eq!(command_in("Run `codex login` in a terminal."), Some("codex login"));
+        assert_eq!(command_in("Sign in first: run `opencode auth login` in a terminal."), Some("opencode auth login"));
+        assert_eq!(command_in("Run `ollama pull qwen3:8b` in a terminal."), Some("ollama pull qwen3:8b"));
         for none in ["Try again later.", "Files go in `app/`.", "An `unclosed quote"] {
             assert_eq!(command_in(none), None, "{none}");
         }
@@ -2797,8 +2716,6 @@ mod tests {
         let mut ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
         ws.set_person(|m| {
             m.builder = Some("Local".into());
-            m.asset_budget_usd = 42.0;
-            m.generate_assets = true;
         })
         .unwrap();
         ws.manifest.stack = "Godot".into();
@@ -2811,7 +2728,6 @@ mod tests {
             model: "qwen3:8b".into(),
             // Nothing listens there: the run only has to start and write its feed.
             base_url: Some("http://127.0.0.1:0/v1".into()),
-            ssh_host: None,
             enabled: true,
         };
         app.backends = vec![local.clone()];
@@ -2831,8 +2747,6 @@ mod tests {
         assert!(feed.iter().any(|i| matches!(i, FeedItem::User(u) if u.text() == "add a jump")), "the typed request is the run's follow-up: {feed:?}");
         let saved = Workspace::open(&ws.root).unwrap().manifest;
         assert_eq!(saved.builder.as_deref(), Some("Local"), "the saved builder is kept");
-        assert_eq!(saved.asset_budget_usd, 42.0, "the saved budget is kept");
-        assert!(saved.generate_assets, "the saved asset setting is kept");
         assert_eq!(saved.stack, "Godot", "the saved stack is kept");
         app.runs.stop_all();
     }

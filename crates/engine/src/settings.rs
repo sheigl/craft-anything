@@ -128,8 +128,6 @@ pub struct Settings {
     /// What the files already in a folder picked for a new project are: `None` asks each time;
     /// the person's "don't ask again" answer otherwise.
     pub existing_files: Option<crate::workspace::ExistingFiles>,
-    /// Generated game assets: the budget a new project starts with and the picture model.
-    pub assets: AssetSettings,
     /// External MCP servers whose tools are offered as Craft Anything tools (`[[plugins.mcp]]`).
     pub plugins: crate::plugins::PluginSettings,
     /// How builds are checked and when refining stops (`[build]`).
@@ -189,30 +187,6 @@ impl BuildSettings {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct AssetSettings {
-    /// What a new project may spend on generated pictures and 3D models before the person is
-    /// asked (US dollars). Each project keeps its own budget once created.
-    pub budget_usd: f64,
-    /// The picture model, by its id in the asset table (`nano-banana-pro`, `flux-dev`…); `None` = the
-    /// table's default.
-    pub image_model: Option<String>,
-}
-
-impl Default for AssetSettings {
-    fn default() -> Self {
-        AssetSettings { budget_usd: crate::workspace::ASSET_BUDGET_USD, image_model: None }
-    }
-}
-
-impl AssetSettings {
-    /// The budget for a new project; a negative or non-number value gives the built-in default.
-    pub fn budget(&self) -> f64 {
-        if self.budget_usd.is_finite() && self.budget_usd >= 0.0 { self.budget_usd } else { crate::workspace::ASSET_BUDGET_USD }
-    }
-}
-
 impl Default for Settings {
     fn default() -> Self {
         Settings {
@@ -232,7 +206,6 @@ impl Default for Settings {
             projects_dir: None,
             project_folders: Vec::new(),
             existing_files: None,
-            assets: AssetSettings::default(),
             plugins: crate::plugins::PluginSettings::default(),
             build: BuildSettings::default(),
             not_loaded: None,
@@ -1177,22 +1150,6 @@ default = "Claude Code"
         assert_eq!(recovered.language, "de");
         assert_eq!(recovered.ai, current.ai);
         assert!(!pending_path.exists());
-    }
-
-    #[test]
-    fn the_asset_budget_is_a_setting_and_old_configs_load() {
-        let old: Settings = toml::from_str("mode = \"experienced\"\nauto_mode = false\n").unwrap();
-        assert_eq!(old.assets.budget(), 5.0, "a config without [assets] gets the built-in budget");
-        assert_eq!(old.assets.image_model, None);
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.toml");
-        let mut s = Settings::default();
-        s.assets.budget_usd = 12.5;
-        s.assets.image_model = Some("flux-schnell".into());
-        s.save_to(&path).unwrap();
-        assert_eq!(Settings::load_from(&path), s);
-        let odd: Settings = toml::from_str("[assets]\nbudget_usd = -3.0\n").unwrap();
-        assert_eq!(odd.assets.budget(), 5.0, "a negative budget isn't used");
     }
 
     #[test]

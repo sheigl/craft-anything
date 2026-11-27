@@ -143,8 +143,8 @@ Both modes drive the same engine.
 Clean room is a rule about what Craft Anything offers and refuses. It is not an operating-system
 sandbox: it doesn't isolate your computer. A coding agent you run still acts as you, and what it can
 read, write or run depends on its own permissions. Which of an agent's own tools Craft Anything can
-refuse differs by agent; for Claude Code's tools in chats and questions, see
-[`docs/claude-code.md`](docs/claude-code.md).
+refuse differs by agent; for OpenCode's tools in chats and questions, see
+[`docs/opencode.md`](docs/opencode.md).
 
 Switch in the title bar or Settings, with `settings_set deep_mode true`, or for one CLI run with
 `--deep` (or `--clean-room`).
@@ -157,19 +157,14 @@ Switch in the title bar or Settings, with `settings_set deep_mode true`, or for 
 
 ## AI
 
-Building needs a coding agent on your computer. **Claude Code** is supported first: Craft
-Anything runs your own, unmodified `claude` program, which uses your own sign-in; Craft Anything
-never sees or handles your account. Your use of it falls under your own agreement with
-Anthropic. See [docs/claude-code.md](docs/claude-code.md) for how and why. A Codex adapter
-exists but hasn't been verified on a real install yet. **GitHub Copilot** can use your installed
-Copilot CLI through ACP: sign in separately with `copilot login`. **Grok Build** can use your
-installed `grok` program through ACP (`grok agent stdio`): sign in separately with `grok login`.
-See [docs/grok.md](docs/grok.md). **Kimi Code CLI** can use your installed `kimi` program through
-ACP (`kimi acp`): sign in separately with `kimi login`; it hasn't been run live yet. Other agents that speak ACP (Gemini CLI,
-Qwen Code, opencode, goose, Hermes, Maki, Devin) can be switched to it per backend; of those, Maki
-and Devin have been run live (Devin authenticates with the backend's stored key — its own CLI
-sign-in doesn't count over ACP). Anthropic, OpenAI, OpenRouter, xAI (Grok, when `XAI_API_KEY` is
-set) and local OpenAI-compatible servers are available for questions and analysis (Settings → AI).
+Building needs **OpenCode** on your computer: Craft Anything runs your own, unmodified `opencode`
+program, which uses your own sign-in; Craft Anything never sees or handles your account. Your use
+of it falls under your own agreement with its maker. See [docs/opencode.md](docs/opencode.md) for
+how and why. Questions, analysis and API-backend builds use a model server on your own network —
+Ollama, LM Studio, llama.cpp, vLLM, or any OpenAI-compatible server (Settings → AI). Craft
+Anything has no cloud service: it stores no API keys, sends nothing to a hosted model, and shows
+no prices. A local server usually answers one request at a time, so the app sends one and waits
+for its answer before sending the next: a chat started during a build waits its turn.
 
 ## Built for agents
 

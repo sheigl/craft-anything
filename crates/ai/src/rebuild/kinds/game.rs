@@ -4,10 +4,6 @@
 use super::*;
 use craft_anything_engines::game;
 
-/// Told to a resumed builder when the person turned generated assets off after some were made.
-const ASSETS_NOW_OFF: &str =
-    "Generated assets are now off for this project: don't make more with assets_image_generate or assets_model_generate. Keep the ones already in app/.";
-
 /// Whether `at` starts a word, where a hyphen joins it to the word before: "(level editor)", but
 /// not "low-level" or "multilevel".
 fn starts_word(request: &str, at: usize) -> bool {
@@ -139,36 +135,25 @@ impl TargetKind for GameKind {
         "a playable game that plays like the original: the same rules, controls, numbers and feel"
     }
 
-    /// Assemble the game's study, screenshot, self-test and optional generated-asset instructions.
+    /// Assemble the game's study, screenshot and self-test instructions.
     /// Existing projects keep their own checks; website targets omit native-code study requirements.
     fn brief_sections(&self, cx: &BriefCx) -> Vec<String> {
         let target = &cx.ws.manifest.target;
         if matches!(target, TargetRef::Website { .. }) {
             return vec![screenshot::contract(cx.sees_pictures), self_test::SELF_TEST_CONTRACT.to_string()];
         }
-        // Paid, so only when the person turned it on for this project and a key is set up.
-        let generated = cx.assets && cx.ws.manifest.generate_assets;
         if cx.ws.manifest.own_project() {
-            return generated.then(|| assets_note(cx.ws, cx.image_model)).into_iter().collect();
+            return Vec::new();
         }
-        let mut s = vec![game_steps(cx.deep, cx.ghidra, matches!(target, TargetRef::Local { .. }), generated, cx.sees_pictures)];
-        if generated {
-            s.push(assets_note(cx.ws, cx.image_model));
-        }
+        let mut s = vec![game_steps(cx.deep, cx.ghidra, matches!(target, TargetRef::Local { .. }), cx.sees_pictures)];
         s.push(screenshot::contract(cx.sees_pictures));
         s.push(self_test::SELF_TEST_CONTRACT.to_string());
         s
     }
 
-    /// The person may have turned generated assets on (or added a key) or off since the brief.
-    fn follow_up_sections(&self, cx: &BriefCx) -> Vec<String> {
-        if cx.assets && cx.ws.manifest.generate_assets {
-            vec![assets_note(cx.ws, cx.image_model)]
-        } else if !cx.ws.assets().is_empty() {
-            vec![ASSETS_NOW_OFF.to_string()]
-        } else {
-            Vec::new()
-        }
+    /// A game's brief doesn't change between turns.
+    fn follow_up_sections(&self, _cx: &BriefCx) -> Vec<String> {
+        Vec::new()
     }
 
     /// Every game must play its core loop; a game of a website has no mechanics sheet (its brief

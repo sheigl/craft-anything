@@ -14,7 +14,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: "ai_models_list",
             title: "List an agent's models",
-            summary: "List the visible chat models and supported thinking depths of a configured catalogue-capable coding agent. Uses the selected installation's configuration and credentials; only OpenCode supports SSH discovery. Returns a total and a page (offset, limit: default 200, maximum 1000). Discovery may start a process and update the CLI cache.",
+            summary: "List the visible chat models and supported thinking depths of a configured catalogue-capable coding agent. Uses the selected installation's configuration and credentials. Returns a total and a page (offset, limit: default 200, maximum 1000). Discovery may start a process and update the CLI cache.",
             beginner: "Shows which models this agent can use.",
             toolset: Toolset::Setup,
             effects,
@@ -105,14 +105,13 @@ mod tests {
                 kind: crate::BackendKind::AgentCli,
                 model: "opencode".into(),
                 base_url: None,
-                ssh_host: None,
                 enabled: true,
             },
             options: crate::BackendOptions { cli_model: Some("test/old".into()), ..Default::default() },
         });
         session.settings.ai = config.to_table().unwrap();
         session.settings.save_to(&path).unwrap();
-        let hub = crate::AiHub::with_stores(Engine::shared(session, specs()), path.clone(), crate::KeyStore::file_only(path.with_file_name("ai-keys.toml")));
+        let hub = crate::AiHub::with_stores(Engine::shared(session, specs()), path.clone());
         (hub, path)
     }
 
@@ -209,7 +208,6 @@ mod tests {
                 kind: crate::BackendKind::AgentCli,
                 model: "opencode".into(),
                 base_url: None,
-                ssh_host: None,
                 enabled: true,
             },
             options: crate::BackendOptions {

@@ -57,14 +57,7 @@ fn run_idle_builder(create_app_dir: bool) -> (ToolError, Vec<Vec<Msg>>) {
         ModelSlot { name: "Scripted".into(), model: Box::new(model), local: true, effort: None, max_turns: 10, context_tokens: 0, tools: Default::default() };
     let api = ApiConversation::start(Arc::new(EngineHost(worker.engine.clone())), vec![slot], LoopConfig::default()).unwrap();
     let entry = crate::BackendEntry {
-        config: crate::BackendConfig {
-            name: "Scripted".into(),
-            kind: BackendKind::OpenaiCompatible,
-            model: "scripted".into(),
-            base_url: None,
-            ssh_host: None,
-            enabled: true,
-        },
+        config: crate::BackendConfig { name: "Scripted".into(), kind: BackendKind::OpenaiCompatible, model: "scripted".into(), base_url: None, enabled: true },
         options: Default::default(),
     };
     let mut kinds = KindRegistry::built_in();
@@ -132,14 +125,7 @@ fn run_busy_builder(ws: &mut Workspace, seen: &Arc<Mutex<usize>>, message: Optio
         ModelSlot { name: "Busy".into(), model: Box::new(model), local: true, effort: None, max_turns: 10, context_tokens: 0, tools: Default::default() };
     let api = ApiConversation::start(Arc::new(EngineHost(worker.engine.clone())), vec![slot], LoopConfig::default()).unwrap();
     let entry = crate::BackendEntry {
-        config: crate::BackendConfig {
-            name: "Busy".into(),
-            kind: BackendKind::OpenaiCompatible,
-            model: "busy".into(),
-            base_url: None,
-            ssh_host: None,
-            enabled: true,
-        },
+        config: crate::BackendConfig { name: "Busy".into(), kind: BackendKind::OpenaiCompatible, model: "busy".into(), base_url: None, enabled: true },
         options: Default::default(),
     };
     let mut kinds = KindRegistry::built_in();
@@ -308,7 +294,6 @@ fn run_build_only_pausing(
             kind: BackendKind::OpenaiCompatible,
             model: "write-once".into(),
             base_url: None,
-            ssh_host: None,
             enabled: true,
         },
         options: Default::default(),

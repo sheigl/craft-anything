@@ -12,8 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const VERSION: u32 = 1;
-/// Sweeps that try a record's delete before giving up on it (a host that's gone, a session the
-/// person deleted already).
+/// Sweeps that try a record's delete before giving up on it (a session the person deleted already).
 const TRIES: u32 = 3;
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -29,17 +28,15 @@ pub struct Entry {
     /// The agent id, to find its adapter ([`AgentAdapters::for_agent`]).
     pub agent: String,
     pub program: String,
-    /// The SSH host it ran on; None: this computer.
-    pub host: Option<String>,
     pub id: String,
     #[serde(default)]
     pub tries: u32,
 }
 
 impl Entry {
-    /// A record of session `id`, started by `agent`'s `program` on `host` (None: this computer).
-    pub fn new(agent: &str, program: &str, host: Option<&str>, id: &str) -> Entry {
-        Entry { version: VERSION, agent: agent.into(), program: program.into(), host: host.map(str::to_string), id: id.into(), tries: 0 }
+    /// A record of session `id`, started by `agent`'s `program` on this computer.
+    pub fn new(agent: &str, program: &str, id: &str) -> Entry {
+        Entry { version: VERSION, agent: agent.into(), program: program.into(), id: id.into(), tries: 0 }
     }
 }
 
@@ -121,18 +118,17 @@ fn sweep_one(path: &Path, mut file: File, adapters: &AgentAdapters) -> Option<St
     if !adapter.discards_sessions() {
         return None;
     }
-    let on = entry.host.as_ref().map(|h| format!(" on {h}")).unwrap_or_default();
-    match adapter.discard_unfinished(&entry.program, &entry.id, entry.host.as_deref()) {
+    match adapter.discard_unfinished(&entry.program, &entry.id) {
         Ok(()) => {
             retire(&file, path);
-            Some(format!("Removed session {}{on}, left unfinished by a build Craft Anything didn't get to stop.", entry.id))
+            Some(format!("Removed session {}, left unfinished by a build Craft Anything didn't get to stop.", entry.id))
         }
         Err(e) => {
             entry.tries += 1;
             if entry.tries >= TRIES {
                 retire(&file, path);
                 let fix = e.remediation.map(|r| format!(" {r}")).unwrap_or_default();
-                return Some(format!("Couldn't remove session {}{on}, left unfinished by an earlier build: {}.{fix}", entry.id, e.message));
+                return Some(format!("Couldn't remove session {}, left unfinished by an earlier build: {}.{fix}", entry.id, e.message));
             }
             if let Ok(bytes) = serde_json::to_vec(&entry) {
                 let _ = file.set_len(0).and_then(|_| file.rewind()).and_then(|_| file.write_all(&bytes));
@@ -151,8 +147,8 @@ mod tests {
     use std::sync::{Arc, PoisonError};
 
     const OWNER_ENV: &str = "CRAFT_ANYTHING_TEST_UNFINISHED_OWNER";
-    /// What the stub was asked to delete: program, session, host.
-    type Asked = Arc<Mutex<Vec<(String, String, Option<String>)>>>;
+    /// What the stub was asked to delete: program and session.
+    type Asked = Arc<Mutex<Vec<(String, String)>>>;
 
     /// Records what it was asked to delete; fails when told to.
     struct Stub {
@@ -172,8 +168,8 @@ mod tests {
         fn args(&self, _cx: &crate::cli_agents::adapters::ArgsCx) -> Vec<String> {
             Vec::new()
         }
-        fn discard_unfinished(&self, program: &str, id: &str, host: Option<&str>) -> Result<(), ToolError> {
-            self.asked.lock().unwrap_or_else(PoisonError::into_inner).push((program.into(), id.into(), host.map(str::to_string)));
+        fn discard_unfinished(&self, program: &str, id: &str) -> Result<(), ToolError> {
+            self.asked.lock().unwrap_or_else(PoisonError::into_inner).push((program.into(), id.into()));
             if self.fail { Err(ToolError::new(ErrorCode::ProgramFailed, "it said no").with_remediation("Do it by hand.")) } else { Ok(()) }
         }
     }
@@ -195,7 +191,7 @@ mod tests {
     #[test]
     fn killed_owner_child() {
         let Some(dir) = std::env::var_os(OWNER_ENV) else { return };
-        let held = Held::record(Path::new(&dir), &Entry::new("test-sweep", "agent-cli", Some("studio"), "ses_killed"));
+        let held = Held::record(Path::new(&dir), &Entry::new("test-sweep", "agent-cli", "ses_killed"));
         assert!(held.is_ok(), "{held:?}");
         std::process::exit(0);
     }
@@ -213,7 +209,7 @@ mod tests {
         assert_eq!(records(&dir), 1, "the owner left its record");
         let (a, asked) = adapters(false);
         let said = sweep(&dir, &a);
-        assert_eq!(*asked.lock().unwrap_or_else(PoisonError::into_inner), [("agent-cli".into(), "ses_killed".into(), Some("studio".into()))]);
+        assert_eq!(*asked.lock().unwrap_or_else(PoisonError::into_inner), [("agent-cli".into(), "ses_killed".into())]);
         assert_eq!(said.len(), 1, "{said:?}");
         assert_eq!(records(&dir), 0);
     }
@@ -226,7 +222,7 @@ mod tests {
         let (a, asked) = adapters(false);
         assert!(sweep_at_startup(d.path(), &a).is_empty(), "nothing there yet");
         let records_dir = dir_in(&crate::failure_log::dir_in(d.path()));
-        drop(Held::record(&records_dir, &Entry::new("test-sweep", "agent-cli", None, "ses_startup")).unwrap());
+        drop(Held::record(&records_dir, &Entry::new("test-sweep", "agent-cli", "ses_startup")).unwrap());
         // A sweep can find the record still locked while another test's child runs, and count no
         // try: sweep until the delete is asked for.
         let mut said = Vec::new();
@@ -237,7 +233,7 @@ mod tests {
             }
             assert_eq!(records(&records_dir), 1, "kept for the next sweep");
         }
-        assert_eq!(*asked.lock().unwrap_or_else(PoisonError::into_inner), [("agent-cli".into(), "ses_startup".into(), None)]);
+        assert_eq!(*asked.lock().unwrap_or_else(PoisonError::into_inner), [("agent-cli".into(), "ses_startup".into())]);
         assert_eq!(said.len(), 1, "{said:?}");
         assert_eq!(records(&records_dir), 0);
     }
@@ -248,7 +244,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let (a, asked) = adapters(true);
         let records_dir = dir_in(&crate::failure_log::dir_in(d.path()));
-        drop(Held::record(&records_dir, &Entry::new("test-sweep", "agent-cli", None, "ses_stuck_startup")).unwrap());
+        drop(Held::record(&records_dir, &Entry::new("test-sweep", "agent-cli", "ses_stuck_startup")).unwrap());
         for _ in 0..100 {
             if sweep_at_startup(d.path(), &a).is_empty() {
                 let asked = asked.lock().unwrap_or_else(PoisonError::into_inner);
@@ -266,7 +262,7 @@ mod tests {
     fn a_running_turns_record_is_left_alone_and_done_removes_it() {
         let d = tempfile::tempdir().unwrap();
         let (a, asked) = adapters(false);
-        let held = Held::record(d.path(), &Entry::new("test-sweep", "agent-cli", None, "ses_live")).unwrap();
+        let held = Held::record(d.path(), &Entry::new("test-sweep", "agent-cli", "ses_live")).unwrap();
         assert!(sweep(d.path(), &a).is_empty());
         assert!(asked.lock().unwrap_or_else(PoisonError::into_inner).is_empty(), "a held record isn't swept");
         held.done();
@@ -280,7 +276,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let (a, asked) = adapters(true);
         // Dropped without `done`: its lock goes, as when the process ends.
-        drop(Held::record(d.path(), &Entry::new("test-sweep", "agent-cli", None, "ses_stuck")).unwrap());
+        drop(Held::record(d.path(), &Entry::new("test-sweep", "agent-cli", "ses_stuck")).unwrap());
         // A sweep can find the record still locked: a program another test starts holds a copy of
         // this process's open files until it runs, and that sweep counts no try. So sweep until it
         // gives up, and count the tries it asked for.
@@ -303,9 +299,9 @@ mod tests {
         std::fs::write(d.path().join("x.json"), "{\"version\":99}").unwrap();
         std::fs::write(d.path().join("y.json"), "not json").unwrap();
         // Agents whose adapter here deletes nothing: one no adapter knows (the plain adapter), and
-        // a built-in one a fork's adapter may have recorded under its id.
-        drop(Held::record(d.path(), &Entry::new("no-such-agent", "agent-cli", None, "ses_other")).unwrap());
-        drop(Held::record(d.path(), &Entry::new("claude", "agent-cli", None, "ses_fork")).unwrap());
+        // one this registry has no adapter for, as a fork's build may have recorded.
+        drop(Held::record(d.path(), &Entry::new("no-such-agent", "agent-cli", "ses_other")).unwrap());
+        drop(Held::record(d.path(), &Entry::new("opencode", "agent-cli", "ses_fork")).unwrap());
         let (a, asked) = adapters(false);
         assert!(sweep(d.path(), &a).is_empty());
         assert!(asked.lock().unwrap_or_else(PoisonError::into_inner).is_empty());
@@ -318,7 +314,7 @@ mod tests {
     fn a_record_retired_while_a_sweep_had_it_open_is_left_alone() {
         let d = tempfile::tempdir().unwrap();
         let (a, asked) = adapters(false);
-        let held = Held::record(d.path(), &Entry::new("test-sweep", "agent-cli", None, "ses_done")).unwrap();
+        let held = Held::record(d.path(), &Entry::new("test-sweep", "agent-cli", "ses_done")).unwrap();
         let path = std::fs::read_dir(d.path()).unwrap().flatten().next().unwrap().path();
         let early = OpenOptions::new().read(true).write(true).open(&path).unwrap();
         held.done();
@@ -327,7 +323,7 @@ mod tests {
         assert_eq!(records(d.path()), 0);
 
         // The same when emptying it failed and the record was only removed.
-        let held = Held::record(d.path(), &Entry::new("test-sweep", "agent-cli", None, "ses_done2")).unwrap();
+        let held = Held::record(d.path(), &Entry::new("test-sweep", "agent-cli", "ses_done2")).unwrap();
         let early = OpenOptions::new().read(true).write(true).open(&held.path).unwrap();
         let path = held.path.clone();
         std::fs::remove_file(&held.path).unwrap();

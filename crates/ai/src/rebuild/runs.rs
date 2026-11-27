@@ -223,7 +223,7 @@ pub fn keep_queue_moving(set: &Arc<Mutex<RunSet>>, engine: &Arc<Engine>, setting
                 s.set_limit(session.settings.build.parallel);
             }
             // Each run keeps its own project's feed, so the events aren't needed here.
-            let hub = AiHub::with_stores(engine, settings_path.clone(), crate::KeyStore::system());
+            let hub = AiHub::with_stores(engine, settings_path.clone());
             let _ = s.poll(&hub);
             if s.queue.is_empty() {
                 s.watched = false;
@@ -400,7 +400,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let blocker = Workspace::create(d.path(), "Blocker", "A game", TargetRef::None).unwrap();
         let ws = Workspace::create(d.path(), "Queued", "A game", TargetRef::None).unwrap();
-        let hub = AiHub::with_stores(hub().engine.clone(), d.path().join("settings.toml"), crate::KeyStore::file_only(d.path().join("keys.toml")));
+        let hub = AiHub::with_stores(hub().engine.clone(), d.path().join("settings.toml"));
         let fake = StandIns::new();
         let mut set = RunSet::new(1);
         // Only the occupied slot is a stand-in. Poll must use the real default starter for A.

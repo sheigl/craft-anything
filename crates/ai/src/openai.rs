@@ -570,7 +570,7 @@ impl ChatStream {
         let has_calls = !self.calls.is_empty();
         for (i, (_, c)) in self.calls.into_iter().enumerate() {
             let input =
-                if c.args.trim().is_empty() { json!({}) } else { serde_json::from_str(&c.args).unwrap_or_else(|_| crate::anthropic::invalid_input(&c.args)) };
+                if c.args.trim().is_empty() { json!({}) } else { serde_json::from_str(&c.args).unwrap_or_else(|_| crate::model::invalid_input(&c.args)) };
             let id = if c.id.is_empty() { format!("call_{i}") } else { c.id };
             blocks.push(Block::ToolUse { id: id.clone(), name: c.name, input });
             if let Some(extra) = c.extra {

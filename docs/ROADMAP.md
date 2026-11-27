@@ -86,7 +86,7 @@ Issues are ranked by people affected and how badly, after leaving out what's alr
 | 3 | R2.9 Everyday use, R2.10 Pinned builds | — | Open to anyone at any time; most lines stand alone |
 | 3 | R1.5 | — | Small leftovers |
 | Any | M3: R3.3, R3.9, R3.11 | — | Open lane |
-| Later | R4.1 macOS CLI, R4.2 Managed tier | **decision** | Not before M5 |
+| Later | R4.1 macOS CLI | **decision** | Not before M5 |
 
 ---
 
@@ -434,18 +434,13 @@ Every round spends the person's money or quota. One that can't do anything shoul
       own; otherwise tokens only, saying why — PR #2236
 - [ ] The Try again line is kept in memory only: after a restart the error card has no line, and
       the CLI and MCP see each turn's `TurnDone` but no run total
-- [ ] **decision** Whether a build gets a token or cost limit of its own, beyond rounds and that
+- [ ] **decision** Whether a build gets a token limit of its own, beyond rounds and that
       stop (#399): a model that changes code without ever running a build isn't caught by it.
-      One shape: price each builder turn before it runs, as asset calls already are
-      (`AssetProvider::estimate` against the project's asset budget, $5 by default), and stop at
-      a limit the person sets. That price is an estimate, so a limit that holds reserves each
-      turn's input and output allowance, counts calls in flight, in parallel and retried, and
-      settles against what the turn used; a turn whose use isn't known doesn't count as money
-      left. #503's spending controls wait on R5.2's wide-PR decision too
-- [ ] Check live that the stop fires on a real API-backend build and the message reads well. It
-      fired on a local Ollama build (the same built-in loop) after two turns that changed nothing
-      in `app/` ("The build stopped after two builder turns changed no files in app/…"); an
-      API-key build is still owed
+      One shape: count each builder turn's tokens before it runs and stop at a limit the person
+      sets. A turn whose token count isn't known (an agent app that reports none) counts as
+      nothing, so a limit that holds needs to reserve each turn's input and output allowance,
+      count calls in flight, in parallel and retried, and settle against what the turn used.
+      #503's spending controls wait on R5.2's wide-PR decision too
 - [x] #736: the build check and the stop message say when `app/` is empty, so a builder that
       claims a build can't hide that nothing was written. v0.3.0 (the reporter's release) had no
       stop after two unchanged turns (#557, merged after it); main stops, and this adds the
@@ -459,8 +454,6 @@ Every round spends the person's money or quota. One that can't do anything shoul
       The unchanged-turn guard already stops a builder that writes nothing; #736's exact Windows run (gemini-cli)
       is not reproduced here. An empty `app/` is named as having no files yet (#771's wording) and the builder is asked to
       write the project and show its build's output, not to fix a build (`NO_PROJECT_PROMPT`). — claimed: fabox-os, branch bugfix/736-stop-empty-build-loop
-- [ ] Live-check #736 on Windows with gemini-cli: an empty app/ and a builder that claims `npm run build`
-      stops after two turns (or 10 checks) with the "no files yet" note, and Try again doesn't restart it
 - [x] A finished builder turn whose own CLI process lingers after its stream already said it was
       done (e.g. a stuck shutdown hook) no longer leaves the build on "Building"/"Pausing" for as
       long as the idle timeout allows (hours, for a builder turn): `run_cli` ends the turn
@@ -748,7 +741,7 @@ Owner: open · Status: todo
       simply asked again, since repeating it is safe
       — claimed: AlexJoaquimPereira, branch bugfix/r5.5-interrupted-ai-call
 - [ ] The same interrupted-call reading remains in `install.rs`'s download: say interrupted there
-      too (the MCP client is covered by #2354 and #2206; fal's paid POST and download by #2426)
+      too (the MCP client is covered by #2354 and #2206)
 - [x] Show the provider's own reason: #369 bought $10 of credit and got only "OpenRouter answered
       400: Provider returned error". Find the reason in the response body and show it — PR #542
 - [x] A Claude build failed with 400 "Invalid `signature` in `thinking` block" once the conversation
@@ -756,7 +749,6 @@ Owner: open · Status: todo
       resumed build's new system prompt changes what Claude's signed thinking blocks were written
       after. Requests now send `thinking.block_binding.prefix_mismatch_behavior: "drop_block"`
       (beta `thinking-binding-controls-2026-08-01`), so those blocks are dropped instead
-- [ ] Check #1585 live: a long Claude build that summarises, then a resumed one, carry on
 - [x] OpenRouter picks an upstream provider per request, and one without tool calling answered
       "400: Provider returned error" (#369): a request with tools now sets
       `provider.require_parameters`, and a 404 "no provider for these parameters" falls back to the
@@ -781,9 +773,6 @@ Owner: open · Status: todo
       after its picture was made says the picture is saved and paid for, and gives its `app/` path
       as `image` so a retry doesn't pay for another picture
       — claimed: AlexJoaquimPereira, branch bugfix/r5.5-fal-generation-timeout
-- [ ] A paid generation that may have been billed isn't counted against the project's asset budget,
-      because cost is recorded only when the file is saved: charge the estimate when the POST may
-      have been billed, so the budget matches what fal charged
 - [x] Each build has an engine of its own: sharing the app's session, whose `attach` points
       at whichever project started last, sent a build's files and asset spending to the wrong project
       (`build.parallel` is 2 by default). It takes on settings and project permissions from the
@@ -794,13 +783,8 @@ Owner: open · Status: todo
       builds at once not run
 - [ ] A setting a builder changes with `settings_set` (Deep mode only) stays in its own engine and
       file: the app's copy doesn't hear of it, and the app's next save can overwrite it
-- [ ] Check #369 live with Kimi K3 and a key limited to Kimi/Moonshot models (needs the person's
-      OpenRouter key): that the build starts, or that the error now names the provider's reason
-- [ ] A live API-key build (needs a key on the test machine)
 - [x] A Google AI Studio (Gemini API) key is its own choice in Settings → AI and first run (#646):
       the `gemini` backend kind uses Gemini's OpenAI-compatible endpoint and `GEMINI_API_KEY`
-- [ ] Check a Gemini build live with a real Google AI Studio key (tool calls through the
-      OpenAI-compatible endpoint)
 - [x] Failure logs for API-backend stops, like the ones agent CLIs write to `logs/` in the config
       folder: a failed model turn writes one (`agent::write_failure_log`) and the error names it
 - [x] Failure logs for an MCP server that doesn't start: a local `[[plugins.mcp]]` server that can't
@@ -876,7 +860,7 @@ yet, and the quick start is how every new person begins.
       within 90 s while the same check passed in the builder's turn and on a re-run; not
       reproduced. The app waited on animation frames, which a window behind others may not get;
       the Electron steps now say to capture after loading instead
-- [ ] A live Windows build whose check stalls (Codex, a Godot project, as in the reports): the
+- [ ] A live Windows build whose check stalls (a Godot project, as in the reports): the
       feed names the check it is in, the builder's own checks stop at their 30-minute limit,
       Pause acts between checks and stops a running build step, and a caught bug leaves "Needs you"
 - [x] A live chat run with a big comparison result, to see Claude Code page it with
@@ -929,17 +913,7 @@ yet, and the quick start is how every new person begins.
 - [ ] Live check on Windows: rebuild a project while its frozen pin runs, and the build isn't
       blocked
 
-**An API key or a bill:**
-- [ ] Run Nano Banana Pro once with a real key (a picture, then a 3D model from it) and check the
-      picture's size and the invoice ($0.15)
-- [ ] fal bills pictures "by rounding up to the nearest megapixel"; estimates use the exact size.
-      Confirm on a real invoice whether a 1024×1024 picture bills as 1 or 2 megapixels, then round
-      in the table (needs a key)
-- [ ] A live extraction run with Kimi K3.1 Pro (needs the person's OpenRouter key)
-
 **A second computer or another system:**
-- [ ] A live run of a project copied between two real computers with Claude Code (#451, #452); done
-      on one Mac with a second `CLAUDE_CONFIG_DIR` standing in for the other computer (STATUS.md)
 - [x] Ghidra setup tried for real on Linux: the guided install (Ghidra 12.1.4 and its Java) on a clean
       Debian 13 and a Debian 13 desktop, then a Deep-mode decompile from Ghidra (STATUS.md, Clean room and
       Deep mode)
@@ -1047,9 +1021,6 @@ yet, and the quick start is how every new person begins.
       build as Play's file lookup does; frozen and light pins still look only in their copy
       — claimed: Fadlalla-ai, branch bugfix/r5.7-live-pin-external-build
 - [ ] Build the new DMG on a Mac (release dry run) and look at the window once
-- [ ] #490 on macOS: a real Deep build through Claude Code with the published 0.3.0 CLI, with
-      2.1.179 and a current version. Windows passed; the Mac CLI was only checked to contain the
-      fixed schema
 - [ ] macOS CLI zip blocked by Gatekeeper when downloaded in a browser (#94), though Apple has its
       notarization tickets: find why the online lookup fails for people (it passes on our Mac, which
       may be exempt), on a machine that shows it
@@ -1225,9 +1196,6 @@ Owner: open · Status: in progress
       MCP server in `session/new`. Its print mode (`kimi -p`) takes the message only in argv and
       can't be handed our server, so it isn't used. Clean room, deep chat and questions are
       refused. Scripted stand-in tests only. - branch `feature/1963-kimi-code-cli`
-- [ ] Kimi Code CLI: run a live deep build with a signed-in `kimi` and check that our server's
-      tools reach the session, which edits and commands send `session/request_permission`, the
-      model list `session/new` returns, and a saved session continuing with `session/load`.
 - [x] Review hardening: cap target handoff at 128 while preserving the active target; propagate
       context-discovery cancellation, normalize CLI-only efforts for Claude requests, and name
       the configured agent in shared picker warnings, with focused regressions and translations
@@ -1303,8 +1271,6 @@ Owner: open · Status: in progress
       — claimed: fabox-os, branch bugfix/1225-opencode-go-session
 - [ ] Settings → AI can only add an agent it detected: add one by choosing its program, for a CLI
       kept somewhere we don't look (#1060)
-- [ ] Verify OpenCode model discovery and an explicit thinking selection on a live SSH host,
-      and complete a live generation with the selected model and variant (local catalogue verified).
 - [x] A stopped, failed or killed OpenCode turn deletes its session, so OpenCode's shared service
       can't resume it and keep running the builder's commands later (#1115). Probed live with
       OpenCode 2.2.5 on Windows: a killed `run --standalone` session stays `running` and the
@@ -1329,9 +1295,6 @@ Owner: open · Status: in progress
       still resume it (#1115). Until there is a safe way to tell such a session from the person's
       own, say so where the sweep reports, with the commands to remove one by hand
       (`opencode session list`, then `opencode session delete <id>`)
-- [ ] A recorded session on an SSH host that can't be reached three times running is dropped from
-      the records while it may still be alive on the host (#1115). Keep the record and say which
-      host still holds a session, rather than forgetting it
 - [ ] Removing the app through the system's own uninstaller or a launcher runs none of our
       clean-up, so recorded OpenCode sessions stay (#1115); only `craft-anything-cli uninstall`
       sweeps them. Say so in the uninstall docs, and sweep from each package's removal step
@@ -1377,7 +1340,7 @@ Owner: open · Status: in progress
 - [ ] When the `opencode` on PATH is 1.x and an OpenCode 2 is installed elsewhere, find and use
       the 2.x one, and confirm a live OpenCode 2 build end to end (#1111 stays open until then)
 
-"Found on this computer" has to mean "can do the job". Today only Claude Code gets everything.
+"Found on this computer" has to mean "can do the job". Today only OpenCode gets everything.
 **Every builder gets the same tools:**
 - [x] A table of what each adapter gets (our tool server, approvals, resume, notes mid-turn, a
       message of any length), as typed data, with a test that fails when one is left out.
@@ -1389,11 +1352,11 @@ Owner: open · Status: in progress
       for the harness's overlay) must carry the server it claims, the notes hook must be in the
       arguments exactly when a note mid-turn is claimed, and a claimed approval channel must be
       there. A cell nobody has checked says `NotYet` with the gap in words rather than guessing;
-      today that is DeepSeek Harness's approvals and every agent with no adapter of its own
+      today that is every agent with no adapter of its own
       — claimed: muraa-p, branch feature/r2.2-adapter-grants
-- [ ] OpenCode's plain adapter never passes our tool server, so its builder has none of our tools
-      and hunts for a setting that doesn't exist (#481). Hand it the server, or build over ACP by
-      default once that passes
+- [ ] An agent with no adapter of its own never gets our tool server, so its builder has none of
+      our tools and hunts for a setting that doesn't exist (#481). Hand it the server, or build
+      over ACP by default once that passes
 - [x] Aider has no adapter, so the plain one hands it the prompt as a file name, and it can open a
       browser sign-in nobody agreed to (#72). Give it an adapter, or stop offering it — claimed: Afloat16, branch bugfix/r2.2-aider-recommendations-20261103
 - [x] Add a non-interactive Aider adapter before recommending it again; detection currently leaves it out.
@@ -1406,14 +1369,11 @@ Owner: open · Status: in progress
       native run (`run_cli`) still started Aider and its unchecked reads. Call it before the setup
       check, with a test through the launch path
       — claimed: hasnain607, branch bugfix/r2.2-aider-clean-room-run-cli
-- [ ] Codex (#499): in a chat the tool server has no active target. The reporter attached a patch
-      for chat continuity; look at that first
 - [x] Codex (#538): list every permitted tool from startup, since Codex doesn't refresh its callable
       list after `enable_toolset` changes it — PR #805
 - [x] Codex (#540): `rebuild_start` was refused by `codex exec`'s approval policy and showed as
       `null`; setup and the builder now approve our tools for Codex (we still ask before running
-      code) and a refusal explains the fix (`docs/codex.md`)
-- [ ] Codex (#540): run `codex exec` on a real install and check `rebuild_start` gets through
+      code) and a refusal explains the fix)
 - [x] Codex (#1867): a refusal of one of our tools that setup doesn't approve (`build_command_run`)
       tells the person to run `setup --client codex`, which changes nothing for it. Say how to
       approve that tool in Codex's own `config.toml` instead, and keep the setup hint for the tools
@@ -1460,18 +1420,10 @@ Owner: open · Status: in progress
       V1 and V2), so a long one can't pass Windows' command-line limit (#402), as Claude Code, Codex,
       Gemini CLI and DeepSeek Harness already do
       — claimed: FuryNocturn, branch feature/r2.2-message-off-argv
-- [ ] Hermes, Devin and Antigravity still take the message in argv (`prompt_on_stdin`),
-      and Aider still does over SSH, so a long one can pass Windows' command-line limit (#402).
-      Aider over SSH needs the file written on the remote host. Hermes' `-z` takes its message
-      only in argv; `hermes chat -Q --query-file -` reads it from stdin, but that is the chat
-      path, not `-z`'s one-shot run (only `-z` marks the run unattended), so check what it prints
-      and approves before moving to it. Devin documents `--prompt-file <FILE>` but not whether
-      `-p` reads it; Antigravity's `-p` reportedly ignores stdin. Neither source is public, so
-      both need a check on a real install
 - [x] Maki: `maki -p` with no prompt argument reads the whole message from stdin (its
       `src/print.rs`), so it goes there now (#402). Not run with a real Maki here
 - [ ] A note sent during a build reaches the builder at its next step on other coding agents with
-      tool hooks (Claude Code only today)
+      tool hooks (OpenCode only today)
 - [x] A note sent during a build reaches an API-backend builder between tool calls, not only after
       its turn: after each tool step the loop claims the waiting notes and adds them after the
       results (`LoopConfig::notes`, the hook's own wording), and the build relays them to the feed
@@ -1483,8 +1435,6 @@ Owner: open · Status: in progress
 - [x] `mcp_servers: null` (or `~`) in a Hermes `config.yaml` takes our entry like an empty table,
       instead of being refused as flow style.
       — claimed: Plastic-time, branch bugfix/r2.2-yaml-null-table
-- [ ] Live-check #116 on Windows: install Hermes natively, start the app from a launcher, and see
-      Settings → AI offer it; #116's "error after every message" has no text yet (asked)
 - [x] Refuse multi-document YAML configs before planning edits or removing registrations.
       — claimed: Plastic-time, branch rrfz/bugfix-r2.2-yaml-single-document
 - [x] A Hermes `config.yaml` that starts with a byte-order mark gets our entry in its own
@@ -1496,38 +1446,21 @@ Owner: open · Status: in progress
       — claimed: Plastic-time, branch bugfix/r2.2-uninstall-blocking-diagnostics
 - [x] Keep each config read error's own advice (a folder at the config path, invalid UTF-8, the I/O error itself), advise fixing a blocked config where it is, and print each uninstall blocker's reason and fix in the CLI.
       — claimed: Plastic-time, branch bugfix/r2.2-uninstall-blocker-advice
-- [ ] See whether Hermes still fails on 0.3.0 (#460: the fix its `fixed` label names was already in
-      0.3.0 when it was filed, and it gives no version)
 
 **Approvals:**
 - [ ] **decision** One approval behaviour across agents, and whether we want an auto-approve mode
-      apart from Clean room and Deep (Auto mode only governs what's asked through us). Today it
-      differs by agent: Claude Code asks our approval tool; OpenCode's builder runs with `--auto`;
-      Hermes's `-z` turns its approvals off on every run, chats included. Clean room's approval
-      rule doesn't reach an agent that never asks us
+      apart from Clean room and Deep (Auto mode only governs what's asked through us). Today
+      OpenCode's builder runs with `--auto` and asks us for nothing: Clean room's approval rule
+      doesn't reach an agent that never asks us
 - [x] Clean room outside builds (#564): a chat or question with Claude Code refuses the agent's own
       file, shell and web tools outright (`--disallowedTools`), not through its defaults; an ACP chat
       refuses them through an approver instead of a consent card (`docs/claude-code.md`)
 - [ ] Say on each adapter, as typed data, what it can be held to (asks us, its own sandbox,
       nothing), in a build, a chat and a question, and have runs act on that, once the decision above
-      is made. Today Codex, Gemini CLI, OpenCode, Antigravity, Hermes and Maki are not held to
-      Clean room in a chat (their own sandbox, if any, is not established)
+      is made. Today OpenCode is not held to Clean room in a chat (its own sandbox, if any, is not
+      established)
 - [x] A Deep build through Claude Code can start subagents again: `--tools` left out `Agent` when
       #637 trimmed the list (#1105) — claimed: justinjohn0306, branch bugfix/r2.2-builder-subagents
-- [ ] Check live that a Clean room chat with Claude Code can't read a file outside its folder, and
-      that an ACP chat in Clean room still reaches our tools (its permission requests for them are
-      allowed, only its own read/write/command/fetch are refused)
-- [ ] Check live what Hermes over ACP asks about: whether its file reads reach our approval policy
-- [ ] Maki's plain `maki -p` builder doesn't ask us before commands, and in Clean room its reads
-      aren't checked (as with every agent that never asks us): say so in the approval decision
-      above, or run Maki over ACP by default once that passes. Outside a build, tools the person
-      allowed in Maki's own permissions (an MCP server's, or all of them with `always_yolo`) still
-      run; the adapter can't see that config
-- [ ] Maki over ACP writes inside its working folder without a permission request (its built-in
-      rule), and that folder is a build's project folder, so writes to our own records (inbox,
-      manifest) skip the approval policy; `maki acp` takes no tool flags to stop it (0.7.0). Start
-      it in `app/` (paths in the prompt relative to that), or ask Maki for a way to make those
-      writes ask; part of the approval decision above
 - [x] OpenCode's own write tool reaches our records too: a builder wrote its progress notes to
       `inbox/build-progress.json` and stopped the build (R5.3 now names the records in the brief
       and says how to go on). Stop those writes in OpenCode itself, with its permission settings
@@ -1546,17 +1479,12 @@ Owner: open · Status: in progress
       above
 
 **ACP:**
-- [ ] Gemini CLI, opencode, goose via ACP or native adapters; each verified live, then turn ACP on
-      by default for the ones that pass
 - [x] Over ACP, suppress `session/update` notifications until `session/load` answers, keeping
       replayed messages and tool activity out of the current turn
       — commit `38ffc39be084`
 - [x] Over ACP, say the turn's token count is unknown. The protocol's `usage_update` measures
       context, so it isn't added to per-turn or project token counts.
       — claimed: rudycelekli, branch bugfix/r2.2-acp-unknown-token-usage
-- [ ] Devin over ACP: `devin acp` asks the host to `authenticate` (`meta.api_key`) before
-      `session/new`, so the backend's stored key is sent — claimed: NibrasAz7, branch
-      feature/r2.2-devin-agent
 
 **Finding them:**
 - [ ] #105, #135, #259, #385 and #423 predate 0.3.0, which looks in more places, and came through
@@ -1570,7 +1498,6 @@ Owner: open · Status: in progress
       branch bugfix/423-disabled-agent-not-offered
 - [x] Say plainly when what's found is the Claude desktop app rather than the `claude` program
       (#259, a guess at its cause)
-- [ ] macOS: check that `Claude.app` is where the desktop app is found (#259's hint is untried there)
 - [x] #259's hint, the gaps left in review of #781: it's hidden when only `~/.ssh/config` suggestions are
       found, a Store install without its `claude-desktop` alias isn't seen, and a desktop app's
       `claude.exe` on PATH is taken for Claude Code (#824) — claimed: FuryNocturn, branch
@@ -1599,8 +1526,6 @@ Owner: open · Status: in progress
       alias is refused before ssh. The Connect job's cancel stops the check, an agent on this computer is not
       checked, and first run leaves SSH hosts to Settings
       — claimed: AlexJoaquimPereira, branch bugfix/r2.2-ssh-agent-check
-- [ ] Gemini CLI's sign-in reportedly refuses individuals now (#400): check, and stop recommending
-      it in the builder setup dialog if so
 - [x] DeepSeek Harness: an adapter runs `dsh --profile headless "<task>"` and hands it our tool
       server as a generated `--patch` overlay for that run (its own project, inbox and mode), since
       the harness reads tool servers only from profile layers; a question gets none and the person's
@@ -1610,8 +1535,6 @@ Owner: open · Status: in progress
 - [x] DeepSeek Harness: send tasks on stdin so multiline and long messages can start through the
       Windows desktop launcher (see the argv note above)
       — claimed: gtxy27, branch `bugfix/r2.2-dsh-stdin`
-- [ ] DeepSeek Harness: no resume (its headless profile keeps no session), and a build on the harness's
-      desktop profile is untried
 - [x] Apply repeated client selections and aliases once, preserving their first selection order.
       — claimed: Plastic-time, branch rrfz/bugfix-r2.2-deduplicate-clients
 - [ ] `setup` writes the plain `mcp` command, so it drops an `--all-tools` an entry already has, and
@@ -1849,8 +1772,8 @@ Gaps found while using the app for real projects.
       Tried live by a maintainer on Windows 10 (a release build of `main` at `b700e1d`,
       2026-11-06): a builder's push was approved and went through
       — claimed: tanish2k09, branch feature/r2.9-project-approvals
-- [ ] Agents that don't ask our approval tool (OpenCode `--auto`, Hermes `-z`, Maki's `-p`) aren't
-      held to a project's approval choices either; part of R2.2's approval decision
+- [ ] An agent that doesn't ask our approval tool (OpenCode with `--auto`) isn't held to a
+      project's approval choices either; part of R2.2's approval decision
 - [ ] Ask each project why the person is examining the software, starting from their first-run
       answer, and keep it unknown when they skip the question. Projects made before this read
       as unknown too: every production
@@ -1998,11 +1921,6 @@ Gaps found while using the app for real projects.
       isn't handed to a same-mode conversation; remove Deep-only capture files when a Clean room
       study replaces them
       — claimed: AlexJoaquimPereira, branch bugfix/r2.9-capture-mode
-- [ ] A saved Claude `--resume`/`--continue` in the backend's extra arguments is refused in a
-      Clean room build or question when it would reuse the project's Deep session, leaving
-      unrelated arguments alone; unit and scripted CLI tests cover the build and question paths
-      (Clean room refuses, Deep allows), but no live signed-in Claude run is done, so this stays
-      open — claimed: AlexJoaquimPereira, branch bugfix/r2.9-saved-resume
 - [x] #504: the builder's plan card can be folded away with its X, or with `project_plan_fold`
       (between builds: a fold during a build can be overwritten by its next save). The steps stay
       in the conversation (`FEED_VERSION` 4, `FeedItem::PlanDismissed`), and a later run's
@@ -2028,9 +1946,6 @@ Gaps found while using the app for real projects.
       screen it came from (upstream rust-windowing/winit#4041, fixed only for 0.31 in #4341):
       `vendor/winit` backports #4341. Not run on two screens with different scaling here
       — claimed: justinjohn0306, branch bugfix/r2.9-window-across-scaled-screens
-- [ ] Show a command's output while it runs: Claude Code reports a tool's result only when it
-      ends, so a long `cargo build` is one quiet line until then. Watching the agent's child
-      processes from outside could say what's running and for how long
 - [x] Release the keep-awake helper before a rebuild reports `Finished`, waiting up to five seconds
       for its supervised cleanup and logging a timeout. Real subprocess stand-ins checked on Linux (#541)
       — claimed: Afloat16, branch bugfix/r2.9-keep-awake-cleanup-20261103
@@ -2055,8 +1970,6 @@ Gaps found while using the app for real projects.
 - [ ] Investigate the Brave Helper crash on launch (#810); needs macOS reproduction
 - [ ] Check whether a private browser outlives an abrupt exit on Windows (its Job Object may not
       be killed when closed); add a watcher there if it does
-- [ ] Claude Code's Ultracode switch (a setting, not an effort level; the effort environment
-      variable we use can't turn it on)
 - [x] A model the list doesn't offer (`opusplan`, `[1m]` variants, one another harness serves) can
       be typed in beside the model list in Settings → AI, as `ai model` already allowed (#470)
 - [x] Claude Code's model follows the person's own setup: the backend no longer passes a
@@ -2122,8 +2035,6 @@ Gaps found while using the app for real projects.
       what the project already has. Checked by a parser test on the result line; the exact line
       Claude Code prints wasn't captured from a live run
       — claimed: bflatastic, branch bugfix/claude-session-too-long
-- [ ] Capture the line Claude Code really prints when its conversation is too long, and decide on
-      a typed field of it if there is one, not on its words (review of #2043)
 - [x] A note the builder's hook took during a turn that ends with a lost or too-long conversation
       isn't in the new conversation's first message, though the feed shows it as delivered
       (review of #2043). Such a note now follows the fresh start (`taken_prompt`), and with no
@@ -2141,8 +2052,6 @@ Gaps found while using the app for real projects.
       and by a build in the app with a typed `~/` folder. A sign-in that expired says so instead
       of "isn't signed in" (the folder's `.claude.json` still names the account)
       — claimed: Claude (Opus 5.5), branch feature/claude-config-dir
-- [ ] A live build with two Claude Code AIs signed in to two accounts, and one over SSH with a
-      `~/` folder (the remote line is unit-tested, not run on another computer)
 
 - [x] The Advanced console's status stays clear of its tabs when the console is narrow
       — claimed: justinjohn0306, branch bugfix/r2.9-console-status-overlap
@@ -2719,7 +2628,7 @@ Owner: open · Status: in progress
       — claimed: chordpli, branch test/r3.11-text-read-live-chat
 - [ ] A text file is still "A file we don't recognise yet" everywhere but triage's answer: the
       target's kind stays `unknown`, so `core_targets_list` and triage's `description` say so, and
-      Codex tried `core_overview_show` on a `.md` before triage. Give text its own target kind (or
+      a builder tried `core_overview_show` on a `.md` before triage. Give text its own target kind (or
       description) so the list and the app call it text — claimed: Martin-Aziz, branch bugfix/r3.11-text-target-kind
 - [x] AArch64 register and bitmask-immediate moves read their zero register: `mov x19, x0` (ORR from
       `xzr`) lifts to `x19 = xzr;` and `mov w0, #0xff00ff00` to `w0 = wzr;`. Move the last operand
@@ -4043,12 +3952,6 @@ Owner: open · Status: in progress
 Owner: maintainers · Status: todo
 - [ ] **decision** A standalone macOS CLI that can carry its ticket, such as a stapled `.pkg`; that
       needs a Developer ID Installer certificate in the release secrets
-
-### R4.2 Managed tier
-Owner: maintainers · Status: todo
-- [ ] **decision** Managed tier: account backend, usage metering (Claude API under our own key only)
-- [ ] Before the managed tier or any paid offering: confirm the Claude Code orchestration question
-      with Anthropic (claude-code.md)
 
 ---
 

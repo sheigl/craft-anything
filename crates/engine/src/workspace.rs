@@ -448,13 +448,6 @@ pub struct Manifest {
     /// The agent's last plain-words summary, shown when the project is reopened.
     #[serde(default)]
     pub last_reply: String,
-    /// What generated pictures and 3D models may cost before the person is asked (US dollars).
-    #[serde(default = "default_asset_budget")]
-    pub asset_budget_usd: f64,
-    /// The person lets the builder generate pictures and 3D models (paid, so off until they turn
-    /// it on; it also needs a key for an asset provider).
-    #[serde(default)]
-    pub generate_assets: bool,
     /// The app is the project folder itself: the person's own files, which the builder edits in
     /// place, instead of app/.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -524,8 +517,6 @@ impl Manifest {
             capture_deep: None,
             allowed_actions: Vec::new(),
             last_reply: String::new(),
-            asset_budget_usd: ASSET_BUDGET_USD,
-            generate_assets: false,
             app_in_root: false,
             start_files: Vec::new(),
             builder: None,
@@ -551,8 +542,6 @@ impl Manifest {
 
     /// Take the fields the person owns from `other` (what's on disk).
     fn take_person_fields(&mut self, other: &Manifest) {
-        self.asset_budget_usd = other.asset_budget_usd;
-        self.generate_assets = other.generate_assets;
         self.allowed_actions = other.allowed_actions.clone();
         self.builder.clone_from(&other.builder);
         self.questions = other.questions;
@@ -560,29 +549,6 @@ impl Manifest {
         self.name.clone_from(&other.name);
     }
 }
-
-/// The starting budget for generated assets.
-pub const ASSET_BUDGET_USD: f64 = 5.0;
-
-fn default_asset_budget() -> f64 {
-    ASSET_BUDGET_USD
-}
-
-/// One generated asset (a picture or a 3D model) and what it cost.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AssetRecord {
-    /// Where it was saved, relative to app/.
-    pub file: String,
-    /// "image" or "model".
-    pub kind: String,
-    /// What it was made from (the description, or the picture it was made from).
-    pub prompt: String,
-    pub cost_usd: f64,
-    pub at_ms: u64,
-}
-
-/// The list of generated assets, in the workspace folder.
-const ASSETS: &str = "assets.json";
 
 /// What a project's builds and questions have taken and used, every run together (`usage.json`).
 /// A rebuild turn and a question can add to it; everything else reads it.
@@ -597,14 +563,6 @@ pub struct ProjectUsage {
     pub output_tokens: u64,
     /// At least one turn didn't report tokens. The counts only include reported usage.
     pub tokens_incomplete: bool,
-    /// Everything reported, in US dollars: what API keys were charged plus coding agents' own
-    /// estimates at API prices.
-    pub cost_usd: f64,
-    /// The part of `cost_usd` charged to an API key. The rest is an estimate, which is all files
-    /// from before this field held.
-    pub api_billed_usd: f64,
-    /// Some of it came with a price; agents that report none leave tokens only.
-    pub priced: bool,
 }
 
 /// What a project's runs did, line by line; the run is its only writer.
@@ -674,23 +632,10 @@ impl ProjectUsage {
         write_atomic(&root.join(USAGE_FILE), &json)
     }
 
-    /// One agent turn's tokens and reported cost (a price that isn't a sensible number is skipped).
-    /// `estimate`: the cost is the agent's own guess at API prices, not a key's charge.
-    pub fn add_turn(&mut self, input: u64, output: u64, cost_usd: Option<f64>, estimate: bool) {
+    /// One agent turn's tokens.
+    pub fn add_turn(&mut self, input: u64, output: u64) {
         self.input_tokens = self.input_tokens.saturating_add(input);
         self.output_tokens = self.output_tokens.saturating_add(output);
-        if let Some(c) = cost_usd.filter(|c| c.is_finite() && *c >= 0.0) {
-            self.cost_usd += c;
-            if !estimate {
-                self.api_billed_usd += c;
-            }
-            self.priced = true;
-        }
-    }
-
-    /// The part of the cost that is a coding agent's estimate rather than a key's charge.
-    pub fn estimated_usd(&self) -> f64 {
-        (self.cost_usd - self.api_billed_usd).max(0.0)
     }
 
     pub fn tokens(&self) -> u64 {
@@ -698,7 +643,7 @@ impl ProjectUsage {
     }
 
     pub fn used_anything(&self) -> bool {
-        self.tokens() > 0 || self.tokens_incomplete || self.priced
+        self.tokens() > 0 || self.tokens_incomplete
     }
 }
 
@@ -814,11 +759,8 @@ impl Workspace {
         // Ready stays ready; anything else can carry on (with a new conversation).
         copy.manifest.status = if m.status == Status::Ready { Status::Ready } else { Status::Stopped };
         copy.save()?;
-        let (budget, generate, builder, allowed, questions, approvals) =
-            (m.asset_budget_usd, m.generate_assets, m.builder.clone(), m.allowed_actions.clone(), m.questions, m.approvals.clone());
+        let (builder, allowed, questions, approvals) = (m.builder.clone(), m.allowed_actions.clone(), m.questions, m.approvals.clone());
         copy.set_person(|c| {
-            c.asset_budget_usd = budget;
-            c.generate_assets = generate;
             c.builder = builder;
             c.allowed_actions = allowed;
             c.questions = questions;
@@ -923,9 +865,8 @@ impl Workspace {
         self.write_manifest(&m)
     }
 
-    /// Change the fields the person owns (the asset budget, whether assets are generated, the
-    /// actions always allowed): start from what's on disk, apply `f` and save. This is the only
-    /// way they change.
+    /// Change the fields the person owns (the actions always allowed, the builder, the name):
+    /// start from what's on disk, apply `f` and save. This is the only way they change.
     pub fn set_person(&mut self, f: impl FnOnce(&mut Manifest)) -> Result<(), ToolError> {
         if let Ok(disk) = Workspace::open(&self.root) {
             self.manifest.take_person_fields(&disk.manifest);
@@ -1006,28 +947,9 @@ impl Workspace {
         copy_pictures(&self.reference_dir(), files).map(|v| v.len())
     }
 
-    /// Every generated asset so far, oldest first.
-    pub fn assets(&self) -> Vec<AssetRecord> {
-        std::fs::read(self.root.join(ASSETS)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
-    }
-
     /// What the builds have taken and used so far, or that it can't be known.
     pub fn usage(&self) -> UsageRead {
         ProjectUsage::read(&self.root)
-    }
-
-    /// What generated assets have cost so far.
-    pub fn assets_spent(&self) -> f64 {
-        // A fold from 0.0: an empty `sum()` of floats is -0.0, which prints as "$-0.00".
-        self.assets().iter().fold(0.0, |spent, a| spent + a.cost_usd)
-    }
-
-    /// Add a generated asset to the list.
-    pub fn record_asset(&self, rec: AssetRecord) -> Result<(), ToolError> {
-        let mut all = self.assets();
-        all.push(rec);
-        let json = serde_json::to_vec_pretty(&all).map_err(|e| ToolError::internal(e.to_string()))?;
-        write_atomic(&self.root.join(ASSETS), &json)
     }
 
     /// Pictures attached to messages (what the person wants changed), kept apart from the
@@ -1107,7 +1029,6 @@ pub const OWN_NAMES: &[&str] = &[
     USAGE_FILE,
     ACTIVITY_LOG,
     ACTIVITY_LOG_OLD,
-    ASSETS,
     "transcript.json",
     "extract-transcript.json",
     AGENT_SESSION_FILE,
@@ -1602,15 +1523,15 @@ mod tests {
     fn a_projects_usage_adds_up_across_runs_and_a_newer_file_is_left_alone() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(ProjectUsage::read(dir.path()), UsageRead::None, "nothing yet");
-        for cost in [Some(1.25), None, Some(f64::NAN), Some(2.0)] {
+        for tokens in [(100, 10), (0, 0), (120, 20), (120, 0)] {
             ProjectUsage::update(dir.path(), |u| {
                 u.work_ms += 1_000;
-                u.add_turn(100, 10, cost, true);
+                u.add_turn(tokens.0, tokens.1);
             })
             .unwrap();
         }
         let u = ProjectUsage::read(dir.path()).known().unwrap();
-        assert_eq!((u.version, u.work_ms, u.tokens(), u.cost_usd, u.priced), (USAGE_VERSION, 4_000, 440, 3.25, true));
+        assert_eq!((u.version, u.work_ms, u.tokens()), (USAGE_VERSION, 4_000, 370));
         std::fs::write(dir.path().join(USAGE_FILE), r#"{"version": 99, "work_ms": 5}"#).unwrap();
         assert!(ProjectUsage::update(dir.path(), |u| u.work_ms = 0).is_err());
         assert_eq!(ProjectUsage::read(dir.path()).known().unwrap().work_ms, 5, "read as far as it's known, never written over");
@@ -1622,7 +1543,7 @@ mod tests {
         let unreadable = |root: &Path, why: &str| {
             assert_eq!(ProjectUsage::read(root), UsageRead::Unreadable, "{why}");
             assert!(ProjectUsage::read(root).known().is_none(), "{why}");
-            assert!(ProjectUsage::update(root, |u| u.add_turn(1, 1, Some(1.0), false)).is_err(), "{why}");
+            assert!(ProjectUsage::update(root, |u| u.add_turn(1, 1)).is_err(), "{why}");
         };
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join(USAGE_FILE);
@@ -1649,7 +1570,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt as _;
             let dir = tempfile::tempdir().unwrap();
             let file = dir.path().join(USAGE_FILE);
-            std::fs::write(&file, br#"{"version":1,"cost_usd":2.0}"#).unwrap();
+            std::fs::write(&file, br#"{"version":1,"input_tokens":7}"#).unwrap();
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
             // Root reads it anyway; the case only means something where the permission holds.
             if std::fs::read(&file).is_err() {
@@ -1660,12 +1581,12 @@ mod tests {
 
         // A readable one is known, with the fields it has.
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(USAGE_FILE), br#"{"version":1,"cost_usd":2.0,"priced":true}"#).unwrap();
+        std::fs::write(dir.path().join(USAGE_FILE), br#"{"version":1,"input_tokens":7,"output_tokens":3}"#).unwrap();
         let UsageRead::Known(u) = ProjectUsage::read(dir.path()) else { panic!("a readable file is known") };
-        assert_eq!((u.cost_usd, u.priced), (2.0, true));
+        assert_eq!((u.input_tokens, u.output_tokens), (7, 3));
     }
 
-    /// A build turn and a question can save their cost together: neither may overwrite the other.
+    /// Two runs can save their usage at the same time: neither may overwrite the other.
     #[test]
     fn concurrent_usage_updates_all_count() {
         let dir = tempfile::tempdir().unwrap();
@@ -1677,41 +1598,33 @@ mod tests {
                 s.spawn(move || {
                     start.wait();
                     for _ in 0..25 {
-                        ProjectUsage::update(root, |u| u.add_turn(0, 0, Some(0.01), true)).unwrap();
+                        ProjectUsage::update(root, |u| u.add_turn(1, 2)).unwrap();
                     }
                 });
             }
         });
         let u = ProjectUsage::read(root).known().unwrap();
-        assert!((u.cost_usd - 2.0).abs() < 1e-6, "{u:?}");
-        assert!(u.priced);
+        assert_eq!((u.input_tokens, u.output_tokens), (200, 400), "every update is kept");
     }
 
     #[test]
     fn a_run_holding_an_old_copy_keeps_the_persons_changes() {
         let dir = tempfile::tempdir().unwrap();
         let mut run = Workspace::create(dir.path(), "game", "A snake game", TargetRef::None).unwrap();
-        // While the run works, the person raises the budget, turns assets on and always allows npm.
+        // While the run works, the person always allows npm.
         let mut person = Workspace::open(&run.root).unwrap();
-        person
-            .set_person(|m| {
-                m.asset_budget_usd = 20.0;
-                m.generate_assets = true;
-                m.allowed_actions.push("bash:npm".into());
-            })
-            .unwrap();
+        person.set_person(|m| m.allowed_actions.push("bash:npm".into())).unwrap();
         // The run saves its own progress from the copy it started with.
         run.manifest.status = Status::Building;
         run.manifest.note = "Building".into();
         run.save().unwrap();
         let disk = Workspace::open(&run.root).unwrap().manifest;
-        assert_eq!((disk.asset_budget_usd, disk.generate_assets), (20.0, true));
         assert_eq!(disk.allowed_actions, ["bash:npm"]);
         assert_eq!((disk.status, disk.note.as_str()), (Status::Building, "Building"), "the run's own fields are saved");
         // A setter on the old copy starts from what's on disk too.
-        run.set_person(|m| m.asset_budget_usd = 25.0).unwrap();
+        run.set_person(|m| m.allowed_actions.push("bash:cargo".into())).unwrap();
         let disk = Workspace::open(&run.root).unwrap().manifest;
-        assert_eq!((disk.asset_budget_usd, disk.generate_assets), (25.0, true));
+        assert_eq!(disk.allowed_actions, ["bash:npm", "bash:cargo"]);
     }
 
     #[test]
@@ -1833,8 +1746,6 @@ mod tests {
         assert_eq!(ws.manifest.capture_deep, Some(true), "a capture from before the mode was kept counts as Deep");
         assert_eq!(ws.manifest.agent_session_for_mode("claude-code", false), None);
         assert_eq!(ws.manifest.status, Status::Ready);
-        assert_eq!(ws.manifest.asset_budget_usd, ASSET_BUDGET_USD);
-        assert!(!ws.manifest.generate_assets, "assets are generated only once the person turns it on");
         assert!(ws.manifest.checks[0].passed && !ws.is_read_only());
         ws.save().unwrap();
         let saved: Value = serde_json::from_slice(&std::fs::read(dir.path().join(MANIFEST)).unwrap()).unwrap();

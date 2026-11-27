@@ -2,7 +2,6 @@
 //! refinements.
 
 use super::*;
-use craft_anything_engines::assets::{Catalogue, Shape, about_usd};
 
 pub(super) const RULES: &str = "\
 Rules:
@@ -193,30 +192,6 @@ pub(super) fn start_files_note(m: &craft_anything_engine::workspace::Manifest) -
     })
 }
 
-/// Realistic assets with fal.ai: what each tool makes and costs (prices from the asset table,
-/// for the picture model `image_model` names), the budget, where the engine loads them from, and
-/// that every design is original.
-pub(super) fn assets_note(ws: &Workspace, image_model: Option<&str>) -> String {
-    let folder = match game::Builder::from_stack(&ws.manifest.stack) {
-        Some(game::Builder::Unity) => "Unity loads them from Assets/, e.g. Assets/Generated/",
-        Some(game::Builder::Godot) => "Godot loads them from the project, e.g. assets/generated/",
-        Some(game::Builder::Unreal) => "save them under Content/Generated/ and import them with an editor Python script run through UnrealEditor-Cmd",
-        _ => "e.g. assets/generated/",
-    };
-    let budget = ws.manifest.asset_budget_usd;
-    let spent = ws.assets_spent();
-    let table = Catalogue::built_in();
-    // An unknown picture model is reported by the tool itself; the note quotes the default's price.
-    let picture = table.image_model(image_model).or_else(|_| table.image_model(None)).map(|m| m.cost(Shape::Square));
-    let (model_cost, picture_cost) = match (table.model_3d(None).map(|m| m.cost(true)), picture) {
-        (Ok(model), Ok(picture)) => (format!(" ({} each)", about_usd(model + picture)), format!(" ({})", about_usd(picture))),
-        _ => (String::new(), String::new()),
-    };
-    format!(
-        "Realistic assets: you can make them with fal.ai. assets_model_generate makes a textured, game-ready low-poly 3D model (GLB) of one object from a description{model_cost}; set faces to the fewest that still look right (about 500-1500 for small props, 2000-5000 for weapons and vehicles, 6000-15000 for main characters) so the game stays fast; assets_image_generate makes a picture{picture_cost} for textures, skies, backgrounds and menu art. This project's asset budget is ${budget:.2} (${spent:.2} used), so spend it on what the player sees most (the main characters, weapons, vehicles and the level's key props) and use simple shapes for the rest. Save each one inside app/ where the engine loads it ({folder}). Every asset is an original design in the original's style: describe what it is, its shape, materials and colours, never a recognisable character, logo or brand artwork. List each generated file in app/CREDITS.md as made with fal.ai."
-    )
-}
-
 /// Sent once when a Deep-mode build turn ended without decompiling anything.
 pub(super) const DECOMPILE_FIRST: &str = "You haven't decompiled anything yet, and Deep mode requires it. Do it now: open the original's main program with core_target_open, find the functions behind what you built (native_strings_find for names, settings and messages, then follow the references), and read each with native_function_pseudocode, waiting for every result. Put the real values, formulas and rules into app/MECHANICS.md with their function addresses, change the build to use them, and build it again.";
 
@@ -272,10 +247,8 @@ pub(super) const NO_ORIGINALS_NOTE: &str = "This build uses none of the original
 
 /// How to rebuild a game faithfully: the real numbers first, and in Deep mode only, decompiling and
 /// the original's own readable files used 1:1 for the person's private copy (never decrypted);
-/// Clean room copies none of its files. `generated`: the person chose generated assets, so new
-/// models and pictures replace the original's art (in Deep mode its sounds, music, fonts,
-/// animations and maps are still used).
-pub(super) fn game_steps(deep: bool, ghidra: bool, has_target: bool, generated: bool, sees: bool) -> String {
+/// Clean room copies none of its files.
+pub(super) fn game_steps(deep: bool, ghidra: bool, has_target: bool, sees: bool) -> String {
     let mut s = String::from(
         "Making it play like the original:\n\
          - Start app/MECHANICS.md: every number that shapes how it plays. Movement (walk and run speed, acceleration, friction, air control, jump height, gravity, crouch), camera (field of view, mouse sensitivity), each weapon (damage, fire rate, magazine, reload time, spread, recoil, range), health and armour, respawn, scoring, modes, timers, and how computer players behave. Next to each value say where it came from (a file in the game's folder, a function address or evidence id) or mark it \"estimated\". Build from that sheet and keep it up to date.\n\
@@ -298,30 +271,14 @@ pub(super) fn game_steps(deep: bool, ghidra: bool, has_target: bool, generated: 
             "\n- We can't watch the original running on this computer yet, and you can't look at the pictures in reference/: when how it looks in play or how it behaves isn't in the evidence or the person's description, ask the person with core_person_ask.",
         ));
         if !deep {
-            let make = if generated {
-                "Make the models, textures and UI pictures with assets_model_generate and assets_image_generate, and your own sounds, music, fonts and maps"
-            } else {
-                "Make your own simple versions"
-            };
             let seen = sight(sees, "the pictures", "the person's description");
             s.push_str(&format!(
-                "\n- Art, sounds, models, animations, maps and UI: Clean room is on, so take nothing from the original game's files. {make} in the original's style: the same role, size, palette and feel, from {seen} and how it plays, without reproducing logos or trademarks. If the person wants the original's own art, tell them it needs Deep mode."
+                "\n- Art, sounds, models, animations, maps and UI: Clean room is on, so take nothing from the original game's files. Make your own simple versions in the original's style: the same role, size, palette and feel, from {seen} and how it plays, without reproducing logos or trademarks. If the person wants the original's own art, tell them it needs Deep mode."
             ));
             return s;
         }
-        let (lead, bring) = if generated {
-            (
-                "- Models, textures and UI pictures: the person chose to generate new ones, so make them with assets_model_generate and assets_image_generate in the original's style instead of copying the original's.\n- Sounds, music, fonts, animations and maps: the person wants them 1:1 from the original game's own files",
-                "the sounds, music, fonts, animations and maps",
-            )
-        } else {
-            (
-                "- Art, sounds, models, animations, maps and UI: the person wants a 1:1 copy made with the original game's own files",
-                "the models, animations, textures, sounds, music, fonts, UI images and maps",
-            )
-        };
         s.push_str(&format!(
-            "\n{lead}, from their own installed copy. Use the originals wherever they can be read: bring {bring} from the game folder into the project (converting formats as the engine needs), for the person's own use on this computer. Craft Anything's own tools read game archives, so use them first: call enable_toolset with \"formats\", then game_archives_list finds the game's archives, game_pak_list, game_iostore_list, game_unity_list and game_unity_bundle_list show what's inside, game_pak_extract takes files out of an Unreal .pak, and game_unreal_texture_export (with permission: true, since the person asked for the originals) and game_unity_asset_export save pictures as PNG (and Unity sounds, as a WAV or the FMOD bank they're stored in); game_unreal_sound_export (with permission: true) saves Unreal sounds as the WAV or Ogg file they're stored in. Set up another converter only for what these can't convert yet (such as models and sounds), and keep it inside the project folder. Never decrypt, crack or bypass encryption or copy protection: files inside encrypted archives (for example encrypted .pak, .utoc or .ucas files) stay closed. Recreate those as closely as you can from the pictures, the game's readable data and how it plays, in the same role, size, palette and feel, without reproducing logos or trademarks. List every original file you used in app/CREDITS.md with its source path, and start app/README.md with this line, as written: \"{PRIVATE_USE_NOTE}\" If the build uses none of the original's files in the end, leave that line out and write this one in app/CREDITS.md instead, as written: \"{NO_ORIGINALS_NOTE}\" Craft Anything checks both after each build.",
+            "\n- Art, sounds, models, animations, maps and UI: the person wants a 1:1 copy made with the original game's own files, from their own installed copy. Use the originals wherever they can be read: bring the models, animations, textures, sounds, music, fonts, UI images and maps from the game folder into the project (converting formats as the engine needs), for the person's own use on this computer. Craft Anything's own tools read game archives, so use them first: call enable_toolset with \"formats\", then game_archives_list finds the game's archives, game_pak_list, game_iostore_list, game_unity_list and game_unity_bundle_list show what's inside, game_pak_extract takes files out of an Unreal .pak, and game_unreal_texture_export (with permission: true, since the person asked for the originals) and game_unity_asset_export save pictures as PNG (and Unity sounds, as a WAV or the FMOD bank they're stored in); game_unreal_sound_export (with permission: true) saves Unreal sounds as the WAV or Ogg file they're stored in. Set up another converter only for what these can't convert yet (such as models and sounds), and keep it inside the project folder. Never decrypt, crack or bypass encryption or copy protection: files inside encrypted archives (for example encrypted .pak, .utoc or .ucas files) stay closed. Recreate those as closely as you can from the pictures, the game's readable data and how it plays, in the same role, size, palette and feel, without reproducing logos or trademarks. List every original file you used in app/CREDITS.md with its source path, and start app/README.md with this line, as written: \"{PRIVATE_USE_NOTE}\" If the build uses none of the original's files in the end, leave that line out and write this one in app/CREDITS.md instead, as written: \"{NO_ORIGINALS_NOTE}\" Craft Anything checks both after each build.",
         ));
     }
     s

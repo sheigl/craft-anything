@@ -1,14 +1,11 @@
 //! Questions about a build ("Just ask"): "where are the latest files?", "why did it pick
 //! Bevy?". They're answered without starting a build or a round, and nothing is changed:
 //!
-//! - a coding agent that keeps a session (Claude Code) answers from a copy of the builder's own
-//!   session (`--fork-session`), which isn't kept, with only Read, Glob and Grep (none in Clean
-//!   room) and no tool server, so the builder's session and files stay as they are;
-//! - Copilot starts a fresh ACP session with no tool server: only view, glob and grep in Deep
-//!   mode, no tools in Clean room. It answers from the project context, not the builder's chat;
-//! - an AI with an API key answers with our agent loop on a [`ReadOnlyHost`]: the engine's tools
-//!   that change nothing, pointed at this project in an engine of its own;
-//! - any other agent is refused, since it can't be held to reading.
+//! - a model server answers with our agent loop on a [`ReadOnlyHost`]: the engine's tools that
+//!   change nothing, pointed at this project in an engine of its own;
+//! - a coding agent is refused unless its adapter can be held to reading one (a fresh session, or
+//!   a copy of the builder's own, with only the reading tools and no tool server). OpenCode's
+//!   adapter can't today, so a build's questions go to a model server.
 //!
 //! Every question carries what the project is and its most recently changed files, so a plain
 //! "where is…" is answered even without tools.
@@ -51,10 +48,6 @@ pub struct Answered {
     pub from: AnsweredFrom,
     /// The AI that answered.
     pub backend: String,
-    pub cost_usd: Option<f64>,
-    /// The cost is the agent's own estimate at API prices, not a key's charge.
-    #[serde(default)]
-    pub cost_is_estimate: bool,
     /// English notice for headless callers, when another AI replaced the saved builder.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub builder_notice: Option<String>,
@@ -105,23 +98,20 @@ pub fn ask(
             deep,
             logs: logs.clone(),
             resume,
-            key: crate::cli_agents::acp::key_for(&hub.keys, &entry.config.model, &entry.config.name, entry.config.kind),
             preamble: Some(PREAMBLE.into()),
             ..CliSpec::new(entry.config.clone(), entry.options.clone(), false, Some(ws.root.clone()))
         };
         crate::cli_agents::conversation(spec)
     };
-    let (mut conv, mut from, builder_session): (Box<dyn Conversation>, AnsweredFrom, Option<String>) = match entry.config.kind {
+    let (mut conv, mut from): (Box<dyn Conversation>, AnsweredFrom) = match entry.config.kind {
         BackendKind::AgentCli => {
             let session = ws.manifest.agent_session_for_mode(&entry.config.model, deep).map(str::to_string);
             if let Some(id) = session.as_deref() {
                 bring_back_session(ws, &entry, id);
             }
             // Only a native adapter that resumes can answer from a copy of the builder's chat.
-            // Copilot's ACP question starts fresh, even when the project has a saved session id.
             let native_session = crate::cli_agents::adapter_for(&entry.config.model).resumes();
             let from = answered_from(session.as_deref(), native_session);
-            let builder_session = session.clone();
             let spec = CliSpec {
                 question: true,
                 deep,
@@ -130,7 +120,7 @@ pub fn ask(
                 preamble: Some(PREAMBLE.into()),
                 ..CliSpec::new(entry.config.clone(), entry.options.clone(), false, Some(ws.root.clone()))
             };
-            (crate::cli_agents::conversation(spec), from, builder_session)
+            (crate::cli_agents::conversation(spec), from)
         }
         _ => {
             // An engine of its own, pointed at this project, so a build running meanwhile keeps its.
@@ -139,22 +129,13 @@ pub fn ask(
             let host = Arc::new(ReadOnlyHost(EngineHost(engine)));
             let slot = hub.build_model(&entry)?;
             let toolsets = [Toolset::Core, Toolset::Build].into_iter().collect();
-            let conv =
-                crate::agent::ApiConversation::start_with(host, vec![slot], LoopConfig { prices: cfg.prices.clone(), ..LoopConfig::default() }, toolsets)?;
-            (Box::new(conv), AnsweredFrom::TheFiles, None)
+            let conv = crate::agent::ApiConversation::start_with(host, vec![slot], LoopConfig::default(), toolsets)?;
+            (Box::new(conv), AnsweredFrom::TheFiles)
         }
     };
     let prompt = |from| match from {
         AnsweredFrom::BuildersSession => format!("{}\n\nQuestion: {question}", context(ws)),
         AnsweredFrom::TheFiles => format!("{PREAMBLE}{}\n\nQuestion: {question}", context(ws)),
-    };
-    // Read the builder's total before the question starts: a build turn that finishes meanwhile
-    // may advance the same session, and the fork's total includes that too.
-    let cost_file = logs.as_deref().and_then(Path::parent).map(crate::cli_agents::claude_cost::path_in);
-    let mut builder_before = if from == AnsweredFrom::BuildersSession && entry.config.model == "claude-code" {
-        cost_file.as_deref().zip(builder_session.as_deref()).and_then(|(path, builder)| crate::cli_agents::claude_cost::kept_total(path, builder))
-    } else {
-        None
     };
     conv.send(&prompt(from));
     let mut answered = collect(conv.as_mut(), cancel, WAIT);
@@ -167,38 +148,19 @@ pub fn ask(
             let _ = forget_lost_session(&ws.root, lost);
         }
         from = AnsweredFrom::TheFiles;
-        builder_before = None;
         conv = cli(None);
         conv.send(&prompt(from));
         answered = collect(conv.as_mut(), cancel, WAIT);
     }
-    let (answer, cost_usd, cost_is_estimate) = answered?;
-    // A copy of a session reports the whole session's running cost, not this question's (a
-    // live run said $22.67 for a few cents of cache reads): the difference from the builder's
-    // kept total is what the question added.
-    let (cost_usd, cost_is_estimate) = if from == AnsweredFrom::BuildersSession {
-        // Claude Code reports the whole session's total; other adapters' costs stay as reported.
-        if entry.config.model == "claude-code" {
-            let cost = cost_usd.and_then(|total| crate::cli_agents::claude_cost::fork_cost_from(builder_before, Some(total)));
-            (cost, cost.is_some())
-        } else {
-            // A fork of another agent's session is still the whole session's total; don't show it.
-            (None, false)
-        }
-    } else {
-        (cost_usd, cost_is_estimate)
-    };
-    Ok(Answered { answer, from, backend: entry.config.name.clone(), cost_usd, cost_is_estimate, builder_notice, builder_replacement })
+    let answer = answered?;
+    Ok(Answered { answer, from, backend: entry.config.name.clone(), builder_notice, builder_replacement })
 }
 
 /// The builder's session, kept in the project, put back where its agent looks when this computer
-/// doesn't have it (#451), so the question is answered from the builder's own conversation. Only
-/// for an agent here (a remote one keeps its sessions there). Without it the question is answered
-/// from the files, as when nothing was kept, so a failure here only costs that.
+/// doesn't have it (#451), so the question is answered from the builder's own conversation. Without
+/// it the question is answered from the files, as when nothing was kept, so a failure here only
+/// costs that.
 fn bring_back_session(ws: &Workspace, entry: &crate::BackendEntry, id: &str) {
-    if entry.config.ssh_host.as_deref().is_some_and(|h| !h.trim().is_empty()) {
-        return;
-    }
     if let Some(saved) = super::kept_session_bytes(ws) {
         let adapter = crate::cli_agents::AgentAdapters::default().for_backend(&entry.config.model, &entry.options);
         let _ = adapter.restore_session(id, &saved, &ws.root);
@@ -220,9 +182,8 @@ fn forget_lost_session(root: &Path, lost: &str) -> Result<bool, ToolError> {
     Ok(true)
 }
 
-/// The answer's text and cost, once its turn is done. `cost_is_estimate` says whether the cost is
-/// the agent's own estimate rather than a key's charge.
-fn collect(conv: &mut dyn Conversation, cancel: &CancelToken, wait: Duration) -> Result<(String, Option<f64>, bool), ToolError> {
+/// The answer's text, once its turn is done.
+fn collect(conv: &mut dyn Conversation, cancel: &CancelToken, wait: Duration) -> Result<String, ToolError> {
     let start = Instant::now();
     let mut text = String::new();
     let mut idle_since: Option<Instant> = None;
@@ -230,7 +191,7 @@ fn collect(conv: &mut dyn Conversation, cancel: &CancelToken, wait: Duration) ->
         for e in conv.poll() {
             match e {
                 AgentEvent::TextDelta { text: t } => text.push_str(&t),
-                AgentEvent::TurnDone { cost_usd, cost_is_estimate, .. } => return Ok((text.trim().to_string(), cost_usd, cost_is_estimate)),
+                AgentEvent::TurnDone { .. } => return Ok(text.trim().to_string()),
                 AgentEvent::Error { message, remediation, .. } => {
                     let e = ToolError::new(ErrorCode::ProgramFailed, message);
                     return Err(match remediation {
@@ -256,7 +217,7 @@ fn collect(conv: &mut dyn Conversation, cancel: &CancelToken, wait: Duration) ->
             if text.trim().is_empty() {
                 return Err(ToolError::new(ErrorCode::ProgramFailed, "The AI stopped without answering.").with_remediation("Ask again."));
             }
-            return Ok((text.trim().to_string(), None, false));
+            return Ok(text.trim().to_string());
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -340,30 +301,22 @@ mod tests {
     }
 
     /// #1695: the ask box names the AI that would refuse a question, as `ask` picks it: the
-    /// project's builder while it's on, else the default; Claude Code and API keys answer.
+    /// project's builder while it's on, else the default. A model server answers; an agent CLI
+    /// whose adapter can't be held to reading is named before the question is sent.
     #[test]
     fn the_ai_that_would_refuse_a_question_is_known_before_it_is_sent() {
-        let b = |name: &str, kind, model: &str, enabled| crate::BackendConfig {
-            name: name.into(),
-            kind,
-            model: model.into(),
-            base_url: None,
-            ssh_host: None,
-            enabled,
-        };
+        let b = |name: &str, kind, model: &str, enabled| crate::BackendConfig { name: name.into(), kind, model: model.into(), base_url: None, enabled };
         let list = [
-            b("Codex", BackendKind::AgentCli, "codex", true),
-            b("Claude Code", BackendKind::AgentCli, "claude-code", true),
-            b("Claude", BackendKind::Anthropic, "claude-opus-5-5", true),
-            b("OpenCode", BackendKind::AgentCli, "opencode", false),
+            b("OpenCode", BackendKind::AgentCli, "opencode", true),
+            b("Local", BackendKind::OpenaiCompatible, "qwen3:8b", true),
+            b("OpenCode (work)", BackendKind::AgentCli, "opencode", false),
         ];
         let name = |saved, chosen| cannot_answer(&list, saved, chosen).map(|b| b.name.as_str());
-        assert_eq!(name(Some("Codex"), Some("Claude Code")), Some("Codex"));
-        assert_eq!(name(Some("Claude Code"), None), None);
-        assert_eq!(name(Some("Claude"), Some("Codex")), None, "an API key answers");
-        assert_eq!(name(Some("OpenCode"), Some("Claude Code")), None, "a builder that's off is replaced by the default");
-        assert_eq!(name(None, Some("Codex")), Some("Codex"));
-        assert_eq!(name(None, None), Some("Codex"), "the first agent that's on");
+        assert_eq!(name(Some("OpenCode"), Some("Local")), Some("OpenCode"), "OpenCode's adapter can't be held to reading");
+        assert_eq!(name(Some("Local"), None), None, "a model server answers");
+        assert_eq!(name(Some("OpenCode (work)"), Some("OpenCode")), Some("OpenCode"), "a builder that's off is replaced by the default");
+        assert_eq!(name(None, Some("OpenCode")), Some("OpenCode"));
+        assert_eq!(name(None, Some("Local")), None);
     }
 
     /// A copy of the builder's session has no tool server, and saw the build's tools as gone.
@@ -387,96 +340,6 @@ mod tests {
         let clean = ws.manifest.agent_session_for_mode("claude-code", false);
         assert_eq!(answered_from(clean, true), AnsweredFrom::TheFiles, "a Deep session isn't used in Clean room");
         assert_eq!(answered_from(deep, false), AnsweredFrom::TheFiles, "an adapter that can't resume answers from the files");
-    }
-
-    /// R2.9 through `ask`: a Clean room question passes no resume to the agent and reports the
-    /// files; a Deep question with a Deep session resumes it. A saved `--resume`/`--continue` is
-    /// refused before the agent starts.
-    #[cfg(unix)]
-    #[test]
-    fn a_question_uses_the_session_only_in_the_mode_it_was_saved_in() {
-        use crate::{AiHub, BackendConfig, BackendEntry, BackendKind, BackendOptions, KeyStore};
-        use std::os::unix::fs::PermissionsExt;
-
-        fn ask_with(deep: bool, saved_args: bool, baseline: Option<f64>, advance: Option<f64>) -> (Result<(Answered, String), ToolError>, bool) {
-            let d = tempfile::tempdir().unwrap();
-            let program = d.path().join("claude");
-            let mut script = String::from("#!/bin/sh\nd=$(dirname \"$0\")\nprintf '%s\\n' \"$@\" > \"$d/argv\"\n");
-            if let Some(advance) = advance {
-                script.push_str(&format!("printf '{{\"version\":1,\"totals\":{{\"deep-session\":{advance}}}}}' > \"$d/claude-session-costs.json\"\n"));
-            }
-            script.push_str("cat \"$d/reply.jsonl\"\n");
-            std::fs::write(&program, script).unwrap();
-            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-            std::fs::write(
-                d.path().join("reply.jsonl"),
-                "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"It is a notes app.\"}]}}\n{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"session_id\":\"new-session\",\"total_cost_usd\":1.02}\n",
-            )
-            .unwrap();
-            if let Some(baseline) = baseline {
-                std::fs::write(d.path().join("claude-session-costs.json"), format!("{{\"version\":1,\"totals\":{{\"deep-session\":{baseline}}}}}")).unwrap();
-            }
-            let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
-            let hub = AiHub::with_stores(engine, d.path().join("settings.toml"), KeyStore::file_only(d.path().join("keys.toml")));
-            let mut cfg = hub.config();
-            cfg.upsert(BackendEntry {
-                config: BackendConfig {
-                    name: "Claude".into(),
-                    kind: BackendKind::AgentCli,
-                    model: "claude-code".into(),
-                    base_url: None,
-                    ssh_host: None,
-                    enabled: true,
-                },
-                options: BackendOptions {
-                    command: Some(program.display().to_string()),
-                    args: if saved_args { vec!["--resume".into(), "deep-session".into()] } else { Vec::new() },
-                    ..Default::default()
-                },
-            });
-            hub.engine.session().settings.ai = cfg.to_table().unwrap();
-            let mut settings = hub.engine.session().settings.clone();
-            settings.deep_mode = deep;
-            let mut ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
-            ws.manifest.agent_session = Some("deep-session".into());
-            ws.manifest.agent_session_by = Some("claude-code".into());
-            ws.manifest.agent_session_deep = Some(true);
-            ws.save().unwrap();
-            let answered = ask(&hub, &settings, Some(d.path().join("logs")), &ws, "What is it?", &CancelToken::default());
-            let argv = std::fs::read_to_string(d.path().join("argv")).unwrap_or_default();
-            let spawned = !argv.is_empty();
-            (answered.map(|a| (a, argv)), spawned)
-        }
-
-        let (clean, clean_spawned) = ask_with(false, false, Some(1.0), None);
-        assert!(clean_spawned, "Clean room spawns the agent");
-        let (clean, clean_argv) = clean.unwrap();
-        assert_eq!(clean.from, AnsweredFrom::TheFiles);
-        assert!(!clean_argv.lines().any(|a| a == "--resume" || a == "deep-session"), "{clean_argv:?}");
-
-        let (deep, deep_spawned) = ask_with(true, false, Some(1.0), None);
-        assert!(deep_spawned, "Deep spawns the agent");
-        let (deep, deep_argv) = deep.unwrap();
-        assert_eq!(deep.from, AnsweredFrom::BuildersSession);
-        assert!(deep_argv.lines().any(|a| a == "--resume") && deep_argv.lines().any(|a| a == "deep-session"), "{deep_argv:?}");
-        let cost = deep.cost_usd.unwrap();
-        assert!((cost - 0.02).abs() < 1e-9, "the fork's total less the builder's kept total: {cost}");
-        assert!(deep.cost_is_estimate);
-
-        let (unknown, unknown_spawned) = ask_with(true, false, None, None);
-        assert!(unknown_spawned);
-        let (unknown, _) = unknown.unwrap();
-        assert_eq!(unknown.cost_usd, None, "without a kept builder total the whole session's total isn't this question's");
-
-        let (advanced, advanced_spawned) = ask_with(true, false, Some(1.0), Some(1.01));
-        assert!(advanced_spawned);
-        let (advanced, _) = advanced.unwrap();
-        let cost = advanced.cost_usd.unwrap();
-        assert!((cost - 0.02).abs() < 1e-9, "the builder's total is read before the question starts: {cost}");
-
-        let (err, spawned) = ask_with(false, true, Some(1.0), None);
-        assert!(!spawned, "refused before the agent starts");
-        assert!(err.unwrap_err().message.contains("saved in Deep mode"), "the guard's message");
     }
 
     /// A question that finds the builder's session missing forgets it, unless a build has saved
@@ -537,16 +400,9 @@ mod tests {
     #[test]
     fn an_answer_is_its_words_until_the_turn_ends_and_an_error_is_an_error() {
         let words = |t: &str| AgentEvent::TextDelta { text: t.into() };
-        let done = AgentEvent::TurnDone {
-            backend: "A".into(),
-            input_tokens: 1,
-            output_tokens: 1,
-            tokens_unknown: false,
-            cost_usd: Some(0.02),
-            cost_is_estimate: false,
-        };
+        let done = AgentEvent::TurnDone { backend: "A".into(), input_tokens: 1, output_tokens: 1, tokens_unknown: false };
         let mut ok = Scripted(vec![words("They're in "), words("app/src."), done]);
-        assert_eq!(collect(&mut ok, &CancelToken::default(), WAIT).unwrap(), ("They're in app/src.".to_string(), Some(0.02), false));
+        assert_eq!(collect(&mut ok, &CancelToken::default(), WAIT).unwrap(), "They're in app/src.".to_string());
         let mut bad = Scripted(vec![AgentEvent::Error { message: "not signed in".into(), remediation: Some("Sign in".into()), log: None }]);
         let e = collect(&mut bad, &CancelToken::default(), WAIT).unwrap_err();
         assert_eq!((e.message.as_str(), e.remediation.as_deref()), ("not signed in", Some("Sign in")));

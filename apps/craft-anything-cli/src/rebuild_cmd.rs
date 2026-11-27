@@ -42,7 +42,7 @@ pub struct RebuildArgs {
     #[arg(long, requires = "continue_in")]
     pub resume: bool,
     /// The coding agent to use (an enabled backend name from `ai list`, or an installed agent
-    /// such as `Claude Code`).
+    /// such as `OpenCode`).
     #[arg(long)]
     pub backend: Option<String>,
     /// Refinement rounds after the first build.
@@ -55,10 +55,6 @@ pub struct RebuildArgs {
     /// New projects only; otherwise it's chosen from the request and target.
     #[arg(long)]
     pub build_with: Option<String>,
-    /// Let the builder generate pictures and 3D models for a new game (needs a fal.ai key; paid
-    /// within the project's asset budget). Change it later with `project-assets-allow`.
-    #[arg(long)]
-    pub generate_assets: bool,
 }
 
 pub fn rebuild(cli: &Cli, a: &RebuildArgs) -> u8 {
@@ -91,7 +87,7 @@ fn ensure_agent(hub: &AiHub, requested: Option<&str>) -> Result<(), ToolError> {
     // name, add the first agent found.
     if let Some(d) = hub.detect().into_iter().find(|d| d.suggestion.kind == BackendKind::AgentCli && requested.is_none_or(|name| d.suggestion.name == name)) {
         eprintln!("Using {} ({}).", d.suggestion.name, d.reason);
-        hub.add_backend(d.suggestion, None)?;
+        hub.add_backend(d.suggestion)?;
     }
     Ok(())
 }
@@ -100,16 +96,9 @@ fn ensure_agent(hub: &AiHub, requested: Option<&str>) -> Result<(), ToolError> {
 fn run(cli: &Cli, a: &RebuildArgs) -> Result<bool, ToolError> {
     let engine = make_engine(None, cli.deep_for_run())?;
     let hub = AiHub::new(engine.clone());
-    // Before the build starts, while no session lock is held (#1225).
-    if let Err(e) = hub.ensure_session_id() {
-        log::warn!("couldn't save the OpenCode Go session id: {e}");
-    }
     if a.build_with.is_some() && a.continue_in.is_some() {
         return Err(ToolError::invalid("--build-with is for new projects; a project keeps the stack it was built with.")
             .with_remediation("Leave out --build-with, or start a new project."));
-    }
-    if a.generate_assets && a.continue_in.is_some() {
-        return Err(ToolError::invalid("--generate-assets is for new projects.").with_remediation("Use project-assets-allow for an existing project."));
     }
     ensure_agent(&hub, a.backend.as_deref())?;
     // Refuse an unknown or switched-off name before opening or making a project: a command that
@@ -134,18 +123,13 @@ fn run(cli: &Cli, a: &RebuildArgs) -> Result<bool, ToolError> {
                     return Err(ToolError::invalid("--build-with is for new projects; a project keeps the stack it was built with.")
                         .with_remediation("Leave out --build-with, or start a new project."));
                 }
-                if a.generate_assets {
-                    return Err(
-                        ToolError::invalid("--generate-assets is for new projects.").with_remediation("Use project-assets-allow for an existing project.")
-                    );
-                }
             }
             let place = match (&folder, &a.projects_dir) {
                 (Some(f), _) => Place::At(f, existing),
                 (None, Some(d)) => Place::In(d),
                 (None, None) => Place::Projects,
             };
-            let ws = rebuild::project::new_project(&settings, &a.target, &a.request, place, a.build_with.as_deref(), a.generate_assets, a.backend.as_deref())?;
+            let ws = rebuild::project::new_project(&settings, &a.target, &a.request, place, a.build_with.as_deref(), a.backend.as_deref())?;
             if folder.is_some() {
                 engine.session().remember_project(&ws.root)?;
             }

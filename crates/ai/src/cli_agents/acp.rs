@@ -7,7 +7,7 @@
 //! [`AcpCore`] is the protocol alone (lines in, lines and events out) so it's tested without a
 //! process; [`AcpConversation`] runs it against the agent through `craft_anything_platform`.
 
-use super::{McpCommand, display_for};
+use super::{McpCommand, display_for, shell_quote};
 use crate::model::Stop;
 use crate::{AgentEvent, Conversation, FailureKind, TurnFailure};
 use craft_anything_platform::sync::Mutex;
@@ -23,29 +23,17 @@ use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Agents known to speak ACP, and the arguments that start them in that mode.
-pub const ACP_AGENTS: &[(&str, &[&str])] = &[
-    ("gemini-cli", &["--experimental-acp"]),
-    ("qwen-code", &["--experimental-acp"]),
-    ("opencode", &["acp"]),
-    ("goose", &["acp"]),
-    ("hermes", &["acp"]),
-    ("maki", &["acp"]),
-    ("copilot", &["--acp", "--stdio"]),
-    // Flags that belong to this mode (`--model`, `--no-leader`) go between `agent` and `stdio`.
-    ("grok", &["agent"]),
-    ("devin", &["acp"]),
-    // Its model goes by `session/set_config_option`, so it has no row in `ACP_MODEL_FLAGS`.
-    ("kimi-code", &["acp"]),
-];
+pub const ACP_AGENTS: &[(&str, &[&str])] = &[("opencode", &["acp"])];
 
 /// Agents whose ACP mode takes the backend's model (`cli_model`), and the flag after the ACP
-/// arguments that picks it. Others keep the model they're set to.
-pub const ACP_MODEL_FLAGS: &[(&str, &str)] = &[("maki", "-m"), ("grok", "--model"), ("devin", "--model")];
+/// arguments that picks it. Others keep the model they're set to. OpenCode picks its model with
+/// `session/set_config_option`, so it has no row here.
+pub const ACP_MODEL_FLAGS: &[(&str, &str)] = &[];
 
 /// Agents that ask the host to `authenticate` before a session opens, and the `authMethods` id
-/// the backend's stored key is sent under (`meta.api_key`). Other agents go straight to
-/// `session/new` — a stored key is never sent under an id the table doesn't list.
-pub const ACP_KEY_AGENTS: &[(&str, &str)] = &[("devin", "devin-browser")];
+/// the backend's stored key is sent under. This build has no keyed agent: a local server needs no
+/// key, so nothing is ever authenticated.
+pub const ACP_KEY_AGENTS: &[(&str, &str)] = &[];
 
 /// The `authMethods` id the stored key authenticates with for this agent, if it is one the host
 /// supplies a key for.
@@ -53,11 +41,6 @@ pub fn key_auth_method(agent: &str) -> Option<&'static str> {
     ACP_KEY_AGENTS.iter().find(|(name, _)| *name == agent).map(|(_, method)| *method)
 }
 
-/// The backend's stored key for an agent the host authenticates (`ACP_KEY_AGENTS`); `None` for
-/// every other agent, so the keychain is never asked for a key nobody would use.
-pub fn key_for(store: &crate::KeyStore, agent: &str, backend: &str, kind: crate::BackendKind) -> Option<String> {
-    key_auth_method(agent).and_then(|_| store.resolve(backend, kind))
-}
 /// The arguments after `agent`'s ACP ones that pick `model`; none when its ACP mode isn't known
 /// to take one.
 pub fn model_args(agent: &str, model: Option<&str>) -> Vec<String> {
@@ -152,7 +135,7 @@ struct QueuedPrompt {
 /// The ACP protocol for one conversation.
 pub struct AcpCore {
     backend: String,
-    /// The agent id (`devin`), for [`key_auth_method`] checks.
+    /// The agent id, for [`key_auth_method`] checks.
     agent: String,
     agent_name: String,
     cwd: PathBuf,
@@ -386,14 +369,7 @@ impl AcpCore {
     fn turn_done(&self) -> Out {
         // ACP usage updates describe the current context, without a per-turn token split.
         // Leave usage and cost unknown.
-        Out::Event(AgentEvent::TurnDone {
-            backend: self.backend.clone(),
-            input_tokens: 0,
-            output_tokens: 0,
-            tokens_unknown: true,
-            cost_usd: None,
-            cost_is_estimate: false,
-        })
+        Out::Event(AgentEvent::TurnDone { backend: self.backend.clone(), input_tokens: 0, output_tokens: 0, tokens_unknown: true })
     }
 
     fn response(&mut self, id: u64, msg: &Value) -> Vec<Out> {
@@ -943,14 +919,7 @@ impl AcpConversation {
                 self.busy.store(false, Ordering::SeqCst);
                 self.failure = Some(TurnFailure::from_process(&e));
                 let _ = self.tx.send(AgentEvent::Error { message: e.message, remediation: e.remediation, log: None });
-                let _ = self.tx.send(AgentEvent::TurnDone {
-                    backend: self.backend.clone(),
-                    input_tokens: 0,
-                    output_tokens: 0,
-                    tokens_unknown: true,
-                    cost_usd: None,
-                    cost_is_estimate: false,
-                });
+                let _ = self.tx.send(AgentEvent::TurnDone { backend: self.backend.clone(), input_tokens: 0, output_tokens: 0, tokens_unknown: true });
                 return;
             }
         }
@@ -993,7 +962,7 @@ impl Conversation for AcpConversation {
             let tail = self.lock().as_ref().map(|s| s.stderr.iter().cloned().collect::<Vec<_>>().join("\n")).unwrap_or_default();
             events.extend(self.rx.try_iter());
             let command = craft_anything_platform::process::printable_command(std::ffi::OsStr::new(&self.program), &self.args);
-            let check = format!("{} --version", crate::ssh::shell_quote(&self.program));
+            let check = format!("{} --version", shell_quote(&self.program));
             let log = self.logs.as_ref().and_then(|dir| {
                 let report = crate::failure_log::Report {
                     what: format!("{} ({})", display_for(&self.agent), self.backend),
@@ -1014,14 +983,7 @@ impl Conversation for AcpConversation {
                 )),
                 log,
             });
-            events.push(AgentEvent::TurnDone {
-                backend: self.backend.clone(),
-                input_tokens: 0,
-                output_tokens: 0,
-                tokens_unknown: true,
-                cost_usd: None,
-                cost_is_estimate: false,
-            });
+            events.push(AgentEvent::TurnDone { backend: self.backend.clone(), input_tokens: 0, output_tokens: 0, tokens_unknown: true });
         }
         events
     }
@@ -1050,46 +1012,6 @@ impl Drop for AcpConversation {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn copilot_uses_stdio_acp() {
-        assert_eq!(acp_args("copilot"), Some(["--acp", "--stdio"].as_slice()));
-        assert!(acp_args("unknown-agent").is_none());
-    }
-
-    #[test]
-    fn copilot_authentication_stays_in_its_cli() {
-        let mut core = core(None);
-        core.sign_in_fix = super::super::adapter_for("copilot").sign_in_fix();
-        core.start();
-        let output = events(core.line(r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"Authentication required"}}"#));
-        assert!(
-            matches!(&output[0], AgentEvent::Error { remediation: Some(fix), .. } if fix.contains("copilot login") && fix.contains("restart Craft Anything"))
-        );
-    }
-
-    #[test]
-    fn copilot_model_choices_come_from_the_session_not_a_fixed_catalogue() {
-        let mut core = core(None);
-        core.start();
-        core.line(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#);
-        core.line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"copilot-test","models":{"availableModels":[{"modelId":"model-one","name":"One"},{"modelId":"model-two","name":"Two"},{"name":"missing-id"}]}}}"#);
-        assert_eq!(core.models, ["model-one", "model-two"]);
-        assert!(core.ready);
-    }
-
-    #[test]
-    fn model_metadata_deadlines_name_the_current_agent() {
-        for (agent, name) in [("gemini-cli", "Gemini CLI"), ("copilot", "GitHub Copilot"), ("grok", "Grok Build")] {
-            let mcp = McpCommand { command: "not-started".into(), args: Vec::new(), notes: None };
-            let conversation = AcpConversation::new("Test", agent, "not-started".into(), Vec::new(), PathBuf::new(), mcp, None);
-            let error = conversation.model_metadata_timeout();
-            assert_eq!(error.message, format!("{name} did not list its models before the deadline."));
-            let fix = error.remediation.unwrap();
-            assert_eq!(fix.contains("copilot login"), agent == "copilot");
-            assert_eq!(fix.contains("grok login"), agent == "grok");
-        }
-    }
 
     #[test]
     fn a_read_only_question_opens_a_fresh_session_without_mcp_and_refuses_permissions() {
@@ -1151,80 +1073,13 @@ mod tests {
         assert!(events(usage).is_empty(), "context usage is not a per-turn token count");
         let end = c.line(r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}"#);
         assert!(end.contains(&Out::TurnEnded));
-        assert!(matches!(events(end)[..], [AgentEvent::TurnDone { tokens_unknown: true, cost_usd: None, .. }]));
+        assert!(matches!(events(end)[..], [AgentEvent::TurnDone { tokens_unknown: true, .. }]));
         // The next message goes straight out on the same session.
         assert_eq!(sent(&c.prompt("And then?"))[0]["params"]["sessionId"], "s-1");
     }
 
     /// An agent that advertises auth methods it doesn't need a stored key for (Gemini's OAuth)
     /// goes straight to `session/new`: a key is never sent under another method.
-    /// The key lookup asks the store only for a `ACP_KEY_AGENTS` agent: another agent with a key
-    /// set gets `None` (no keychain read), and so does a key agent without one.
-    #[test]
-    fn key_for_resolves_only_for_key_auth_agents() {
-        let store = crate::KeyStore::file_only(std::env::temp_dir().join(format!("ca-key-for-{}.toml", std::process::id())));
-        store.set("Devin", "sk-dev").unwrap();
-        assert_eq!(key_for(&store, "devin", "Devin", crate::BackendKind::AgentCli).as_deref(), Some("sk-dev"));
-        assert!(key_for(&store, "gemini-cli", "Devin", crate::BackendKind::AgentCli).is_none(), "not a key agent: store is never asked");
-        assert!(key_for(&store, "devin", "Other", crate::BackendKind::AgentCli).is_none(), "no key stored for the backend");
-    }
-
-    #[test]
-    fn advertised_methods_without_key_auth_open_a_session() {
-        let mut c = core(None);
-        c.start();
-        let new = sent(&c.line(
-            r#"{"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":{"loadSession":true},"authMethods":[{"id":"oauth-personal","name":"Log in with Google"},{"id":"api-key","name":"API key"}]}}"#,
-        ));
-        assert_eq!(new[0]["method"], "session/new", "no authenticate: this agent takes no stored key");
-    }
-
-    /// Devin advertises `devin-browser`; the backend's stored key authenticates with it before a
-    /// session opens, and a refused key ends the turn with the fix.
-    #[test]
-    fn devin_authenticates_with_the_stored_key_before_opening_a_session() {
-        let mut c = core(None).with_auth(Some(("devin-browser".into(), "sk-test".into())));
-        c.start();
-        let auth = sent(&c.line(
-            r#"{"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":{"loadSession":true},"authMethods":[{"id":"devin-browser","name":"Log in with browser"}]}}"#,
-        ));
-        assert_eq!(auth[0]["method"], "authenticate");
-        assert_eq!(auth[0]["params"], json!({"methodId": "devin-browser", "meta": {"api_key": "sk-test"}}));
-        let new = sent(&c.line(r#"{"jsonrpc":"2.0","id":2,"result":null}"#));
-        assert_eq!(new[0]["method"], "session/new");
-
-        // Its method isn't advertised: no authenticate, the session is asked for and its own
-        // "not authenticated" refusal is what the run reports.
-        let mut c = core(None).with_auth(Some(("devin-browser".into(), "sk-test".into())));
-        c.start();
-        let new = sent(&c.line(r#"{"jsonrpc":"2.0","id":1,"result":{"authMethods":[{"id":"something-else"}]}}"#));
-        assert_eq!(new[0]["method"], "session/new");
-
-        // A refused key ends the turn and says to add a fresh one.
-        let mut c = core(None).with_auth(Some(("devin-browser".into(), "sk-test".into())));
-        c.start();
-        c.line(r#"{"jsonrpc":"2.0","id":1,"result":{"authMethods":[{"id":"devin-browser"}]}}"#);
-        let ev = events(c.line(r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"bad key"}}"#));
-        assert!(matches!(ev.first(), Some(AgentEvent::Error { remediation: Some(r), .. }) if r.contains("refused the key")), "{ev:?}");
-
-        // A `session/new` refusal with ACP's auth-required code gets the stored-key fix for an
-        // agent that takes one, whatever its message says ("Login required" names no key).
-        let mcp = McpCommand { command: "/opt/ca/craft-anything-cli".into(), args: vec!["mcp".into()], notes: None };
-        let mut c = AcpCore::new("Devin", "devin", "Devin", PathBuf::from("/w/project"), mcp, None).with_auth(Some(("devin-browser".into(), "sk-test".into())));
-        c.start();
-        c.line(r#"{"jsonrpc":"2.0","id":1,"result":{"authMethods":[{"id":"devin-browser"}]}}"#);
-        c.line(r#"{"jsonrpc":"2.0","id":2,"result":null}"#);
-        let ev = events(c.line(r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"Login required"}}"#));
-        assert!(matches!(ev.first(), Some(AgentEvent::Error { remediation: Some(r), .. }) if r.contains("API key")), "{ev:?}");
-
-        // The same refusal for an agent that takes no stored key keeps its sign-in fix.
-        let mut c = core(None);
-        c.start();
-        c.line(r#"{"jsonrpc":"2.0","id":1,"result":{"authMethods":[{"id":"oauth-personal"}]}}"#);
-        let ev = events(c.line(r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required"}}"#));
-        assert!(matches!(ev.first(), Some(AgentEvent::Error { remediation: Some(r), .. }) if r.contains("signed in")), "{ev:?}");
-    }
-
     /// A builder's saved session the agent can't continue (no `loadSession`, or a refused
     /// `session/load`) fails the turn marked lost, so the run sends the brief to a new session —
     /// a follow-up to an empty session would lack the build's context. Chats still continue with
@@ -1493,126 +1348,6 @@ printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt
         assert_eq!(run("read", json!({"path": "/a"})).0, "Read");
         assert_eq!(run("fetch", json!({"url": "https://x"})).0, "WebFetch");
         assert_eq!(run("other", json!({})).0, "t", "unknown kinds are asked about by title");
-    }
-
-    #[test]
-    fn maki_starts_in_acp_mode_with_the_backends_model() {
-        assert_eq!(acp_args("maki"), Some(&["acp"][..]));
-        assert_eq!(model_args("maki", Some(" anthropic/claude-sonnet-4-6 ")), ["-m", "anthropic/claude-sonnet-4-6"]);
-        assert!(model_args("maki", None).is_empty() && model_args("maki", Some(" ")).is_empty());
-        // An agent whose ACP mode isn't known to take a model keeps its own, as before.
-        assert!(model_args("opencode", Some("x/y")).is_empty());
-    }
-
-    /// `maki -m <model> acp` starts with Maki's default model: the flag only counts after `acp`.
-    #[test]
-    fn a_maki_backend_runs_acp_then_its_model_after_its_own_args() {
-        let config = crate::BackendConfig {
-            name: "Maki".into(),
-            kind: crate::BackendKind::AgentCli,
-            model: "maki".into(),
-            base_url: None,
-            ssh_host: None,
-            enabled: true,
-        };
-        let options = crate::BackendOptions {
-            acp: Some(true),
-            cli_model: Some("anthropic/claude-sonnet-4-6".into()),
-            args: vec!["--no-plugins".into()],
-            ..Default::default()
-        };
-        let Some(c) = super::super::acp_for(&super::super::CliSpec::new(config, options, false, None)) else { panic!("Maki speaks ACP") };
-        assert_eq!((c.program.as_str(), c.args.as_slice()), ("maki", &["--no-plugins", "acp", "-m", "anthropic/claude-sonnet-4-6"].map(String::from)[..]));
-        assert!(!c.adapter.acp_mcp_stdio_type());
-    }
-
-    /// Grok's server enum needs `"type": "stdio"`. A session for any other agent leaves it off,
-    /// and a question still attaches no server.
-    #[test]
-    fn only_grok_sends_a_typed_stdio_server() {
-        let mut plain = core(None);
-        plain.start();
-        let untyped = sent(&plain.line(r#"{"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":{"loadSession":true}}}"#));
-        assert_eq!(untyped[0]["method"], "session/new");
-        assert!(untyped[0]["params"]["mcpServers"][0].get("type").is_none());
-
-        let mut grok = core(None);
-        grok.typed_mcp = true;
-        grok.start();
-        let typed = sent(&grok.line(r#"{"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":{"loadSession":true}}}"#));
-        assert_eq!(typed[0]["params"]["mcpServers"][0]["type"], "stdio");
-        assert_eq!(typed[0]["params"]["mcpServers"][0]["name"], "craft-anything");
-
-        let mut question = core(None);
-        question.question = true;
-        question.typed_mcp = true;
-        question.start();
-        let asked = sent(&question.line(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#));
-        assert_eq!(asked[0]["params"]["mcpServers"], json!([]));
-    }
-
-    /// `grok agent [flags] stdio`: the model flag and `--no-leader` sit between `agent` and `stdio`.
-    #[test]
-    fn a_grok_backend_runs_agent_then_its_flags_then_stdio() {
-        let options = crate::BackendOptions { cli_model: Some("grok-4.6".into()), cli_thinking: Some(crate::Effort::Low), ..Default::default() };
-        let Some(c) = super::super::acp_for(&super::super::CliSpec::new(grok_config(), options, false, None)) else { panic!("Grok speaks ACP") };
-        assert_eq!(
-            (c.program.as_str(), c.args.as_slice()),
-            ("grok", &["agent", "--model", "grok-4.6", "--no-leader", "--reasoning-effort", "low", "stdio"].map(String::from)[..])
-        );
-        assert_eq!(c.session_config, [("model".into(), "grok-4.6".into()), ("reasoning_effort".into(), "low".into())]);
-        assert!(!c.args.iter().any(|arg| arg.contains("always-approve") || arg.contains("yolo")));
-
-        let quiet = crate::BackendOptions::default();
-        let Some(plain) = super::super::acp_for(&super::super::CliSpec::new(grok_config(), quiet.clone(), false, None)) else { panic!("Grok speaks ACP") };
-        assert_eq!(plain.args, ["agent", "--no-leader", "stdio"]);
-        assert!(plain.session_config.is_empty());
-        assert!(plain.adapter.acp_mcp_stdio_type());
-        // A chat that is not deep is Clean room. Grok cannot hold that, so the run is refused
-        // before the process starts. The argv is still the one a deep build uses.
-        assert!(plain.access_error.as_ref().is_some_and(|error| error.message.contains("Clean room")));
-
-        let mut question = super::super::CliSpec::new(
-            grok_config(),
-            crate::BackendOptions { cli_model: Some("grok-4.5".into()), effort: Some(crate::Effort::Medium), ..Default::default() },
-            false,
-            None,
-        );
-        question.question = true;
-        let Some(asked) = super::super::acp_for(&question) else { panic!("Grok answers questions") };
-        assert_eq!(asked.args, ["agent", "--model", "grok-4.5", "--no-leader", "--reasoning-effort", "medium", "stdio"]);
-        assert!(asked.question);
-        assert!(asked.access_error.as_ref().is_some_and(|error| error.message.contains("question")));
-        assert_eq!(asked.session_config, [("model".into(), "grok-4.5".into()), ("reasoning_effort".into(), "medium".into())]);
-
-        // Deep chat is analysis only. Grok can still edit when it never asks, so that run is refused too.
-        let mut chat = super::super::CliSpec::new(grok_config(), crate::BackendOptions::default(), false, None);
-        chat.deep = true;
-        let Some(analyse) = super::super::acp_for(&chat) else { panic!("Grok speaks ACP") };
-        assert!(analyse.access_error.as_ref().is_some_and(|error| error.message.contains("deep chat")));
-        assert_eq!(analyse.args, ["agent", "--no-leader", "stdio"]);
-
-        let mut deep = super::super::CliSpec::new(grok_config(), quiet, false, None);
-        deep.deep = true;
-        deep.builder = Some(super::super::Builder { investigation: None, inbox: std::env::temp_dir() });
-        let Some(build) = super::super::acp_for(&deep) else { panic!("a deep build is allowed") };
-        assert!(build.access_error.is_none() && build.validation_error.is_none());
-        assert_eq!(build.args, ["agent", "--no-leader", "stdio"]);
-
-        let blocked = crate::BackendOptions { args: vec!["--always-approve".into()], ..Default::default() };
-        let Some(refused) = super::super::acp_for(&super::super::CliSpec::new(grok_config(), blocked, false, None)) else { panic!("Grok speaks ACP") };
-        assert_eq!(refused.args, ["agent", "--no-leader", "stdio"]);
-        assert!(refused.validation_error.is_some());
-
-        let mut remote = grok_config();
-        remote.ssh_host = Some("other-computer".into());
-        assert!(super::super::acp_for(&super::super::CliSpec::new(remote, crate::BackendOptions::default(), false, None)).is_none());
-        let off = crate::BackendOptions { acp: Some(false), ..Default::default() };
-        assert!(super::super::acp_for(&super::super::CliSpec::new(grok_config(), off, false, None)).is_none());
-    }
-
-    fn grok_config() -> crate::BackendConfig {
-        crate::BackendConfig { name: "Grok".into(), kind: crate::BackendKind::AgentCli, model: "grok".into(), base_url: None, ssh_host: None, enabled: true }
     }
 
     fn session_opened(model: &str, effort: &str) -> String {

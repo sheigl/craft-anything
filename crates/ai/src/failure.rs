@@ -10,7 +10,6 @@ pub enum FailureKind {
     Authentication,
     Billing,
     MissingProgram,
-    ToolsUnavailable,
     Configuration,
     Transient,
     RateLimited,
@@ -90,18 +89,6 @@ impl TurnFailure {
             ErrorCode::EngineMissing | ErrorCode::NotFound => FailureKind::MissingProgram,
             ErrorCode::TimedOut => FailureKind::Transient,
             ErrorCode::NoPermission | ErrorCode::BadSettings | ErrorCode::BadInput => FailureKind::Configuration,
-            _ => FailureKind::Unknown,
-        })
-    }
-
-    /// Claude Code's documented `assistant.error` values, not the assistant's display text.
-    pub(crate) fn claude(code: &str) -> Self {
-        Self::new(match code {
-            "authentication_failed" | "oauth_org_not_allowed" | "cloud_credential_error" => FailureKind::Authentication,
-            "billing_error" | "account_on_hold" => FailureKind::Billing,
-            "invalid_request" | "model_not_found" => FailureKind::Configuration,
-            "rate_limit" => FailureKind::RateLimited,
-            "server_error" | "overloaded" => FailureKind::Transient,
             _ => FailureKind::Unknown,
         })
     }
@@ -189,11 +176,7 @@ mod tests {
     }
 
     #[test]
-    fn structured_claude_errors_and_plain_waits_have_bounded_retry_advice() {
-        assert!(!TurnFailure::claude("billing_error").retryable());
-        assert!(!TurnFailure::claude("authentication_failed").retryable());
-        assert!(TurnFailure::claude("server_error").retryable());
-        assert!(TurnFailure::claude("rate_limit").retryable());
+    fn plain_waits_have_bounded_retry_advice() {
         assert_eq!(retry_after("Please retry in 19.052906498s."), Some(20));
         assert_eq!(retry_after("Rate limit reached. Retry after 2 minutes"), Some(120));
         assert_eq!(retry_after("try again in 500ms"), Some(1));

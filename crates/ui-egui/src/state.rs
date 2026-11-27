@@ -43,9 +43,6 @@ pub struct MakeDraft {
     /// The engine the person picked to build with (else the original's own, or Unity).
     #[serde(default)]
     pub builder: Option<craft_anything_engines::game::Builder>,
-    /// The builder may generate pictures and 3D models for this game (saved with the project).
-    #[serde(default)]
-    pub generate_assets: bool,
     /// The person chose to build without Ghidra (Deep mode with the built-in decompiler) this time.
     #[serde(default)]
     pub skip_ghidra: bool,
@@ -89,7 +86,6 @@ impl Default for MakeDraft {
             pictures: Vec::new(),
             found: None,
             builder: None,
-            generate_assets: false,
             skip_ghidra: false,
             look: false,
             mine: false,
@@ -367,8 +363,6 @@ pub enum Modal {
     About,
     /// Getting a game engine (Unity, Unreal, Godot, Rust), step by step.
     Engine(craft_anything_engines::game::Builder),
-    /// Asking for a fal.ai key when generated assets are turned on without one.
-    Assets,
     /// Getting Ghidra for Deep mode.
     Ghidra,
     /// "Do you have permission?" before a game's files are unpacked.
@@ -473,9 +467,6 @@ pub struct UiState {
     /// Settings → Plugins: the plugin being added.
     #[serde(default)]
     pub plugin_form: PluginForm,
-    /// The remote command being typed for an SSH agent suggestion, by suggestion name.
-    #[serde(default)]
-    pub remote_commands: BTreeMap<String, String>,
     /// The Game files screen.
     #[serde(default)]
     pub game: GameFiles,
@@ -678,7 +669,6 @@ impl Default for UiState {
             pin_draft: Default::default(),
             answers: BTreeMap::new(),
             plugin_form: PluginForm::default(),
-            remote_commands: BTreeMap::new(),
             game: GameFiles::default(),
         }
     }

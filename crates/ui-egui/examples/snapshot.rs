@@ -102,7 +102,7 @@ fn main() {
             let mut a = demo::app(demo::engine(Mode::Beginner, false));
             a.state.first_run = FirstRunStep::Brain;
             a.detected = Some(demo::detected());
-            a.state.backend = Some("Claude Code".into());
+            a.state.backend = Some("OpenCode".into());
             a.backends.clear();
             a
         });
@@ -163,7 +163,7 @@ fn main() {
         render(&out, "first-run-done", w, h, scale, || {
             let mut a = demo::app(demo::engine(Mode::Beginner, false));
             a.state.first_run = FirstRunStep::Done;
-            a.state.backend = Some("Claude Code".into());
+            a.state.backend = Some("OpenCode".into());
             a
         });
     }
@@ -254,7 +254,7 @@ fn main() {
             demo::fill_project(&mut a);
             // What the build took and used (side panel and title bar).
             let mut u = craft_anything_engine::workspace::ProjectUsage { work_ms: 725_000, ..Default::default() };
-            u.add_turn(1_180_000, 42_000, Some(3.21), true);
+            u.add_turn(1_180_000, 42_000);
             if let Some(root) = a.workspace.as_ref().map(|w| w.root.clone()) {
                 a.usage.insert(root, craft_anything_ui_egui::usage::ProjectClock { saved: u.clone(), since: None, unreadable: false });
             }
@@ -375,15 +375,6 @@ fn main() {
     if want("engine-unity") {
         render(&out, "engine-unity", w, h, scale, move || engine_app(Some(craft_anything_engines::game::Builder::Unity), false));
     }
-    if want("assets-offer") {
-        render(&out, "assets-offer", w, h, scale, move || {
-            let mut a = engine_app(None, false);
-            a.asset_keys = Some([(craft_anything_engines::assets::fal::ID.to_string(), false)].into());
-            a.state.make.generate_assets = true;
-            a.state.modal = Some(craft_anything_ui_egui::state::Modal::Assets);
-            a
-        });
-    }
     if want("look-inside") {
         render(&out, "look-inside", w, h, scale, || {
             let mut a = demo::app(demo::engine(Mode::Beginner, true));
@@ -425,23 +416,24 @@ fn main() {
             a
         });
     }
-    // Settings → AI: each asset provider's key (none saved yet), and three AIs: one in use, one
-    // building, one extracting a game's files; settings-ai-error adds a save that failed.
+    // Settings → AI: a local model server in use, an agent app building, a server extracting a
+    // game's files; settings-ai-error adds a save that failed.
     let ai_app = move |error: bool| {
         use craft_anything_ai::{BackendConfig, BackendKind};
         let mut a = engine_app(None, false);
         a.state.settings_open = true;
         a.state.settings_tab = craft_anything_ui_egui::state::SettingsTab::Ai;
-        a.asset_keys = Some([(craft_anything_engines::assets::fal::ID.to_string(), false)].into());
-        let b = |name: &str, kind, model: &str| BackendConfig { name: name.into(), kind, model: model.into(), base_url: None, ssh_host: None, enabled: true };
+        let b = |name: &str, kind, model: &str| BackendConfig { name: name.into(), kind, model: model.into(), base_url: None, enabled: true };
         a.backends = vec![
-            b("Claude Code", BackendKind::AgentCli, "claude-code"),
-            b("Kimi K3.1 Pro (OpenRouter)", BackendKind::Openrouter, "moonshotai/kimi-k3.1-pro"),
-            b("Claude", BackendKind::Anthropic, "claude-opus-5-5"),
+            b("OpenCode", BackendKind::AgentCli, "opencode"),
+            b("Ollama", BackendKind::OpenaiCompatible, "qwen3:8b"),
+            b("LM Studio", BackendKind::OpenaiCompatible, "gemma3:12b"),
         ];
-        a.state.backend = Some("Claude".into());
-        a.builder = Some("Claude Code".into());
-        a.extractor = Some("Kimi K3.1 Pro (OpenRouter)".into());
+        a.backends[1].base_url = Some("http://127.0.0.1:11434/v1".into());
+        a.backends[2].base_url = Some("http://127.0.0.1:1234/v1".into());
+        a.state.backend = Some("Ollama".into());
+        a.builder = Some("OpenCode".into());
+        a.extractor = Some("LM Studio".into());
         if error {
             a.toast("Couldn't save C:/Users/me/AppData/Roaming/craft-anything/config.toml: access is denied.", true);
         }

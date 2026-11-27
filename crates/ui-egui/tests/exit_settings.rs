@@ -1,6 +1,6 @@
 //! Exercise the real exit-save path in a child whose global config directory is isolated.
 
-use craft_anything_ai::{AiConfig, AiHub, BackendConfig, BackendEntry, BackendKind, BackendOptions, Effort, KeyStore};
+use craft_anything_ai::{AiConfig, AiHub, BackendConfig, BackendEntry, BackendKind, BackendOptions, Effort};
 use craft_anything_engine::{Engine, Mode, Session, Settings};
 use craft_anything_platform::process::Process;
 use craft_anything_ui_egui::CraftApp;
@@ -28,12 +28,12 @@ fn exit_save_preserves_latest_ai_and_pending_app_settings() {
     let dir = std::path::PathBuf::from(dir);
     assert_eq!(Settings::path(), dir.join("config.toml"));
     let engine = Arc::new(Engine::new(Session::isolated(&dir)));
-    let hub = Arc::new(AiHub::with_stores(engine.clone(), Settings::path(), KeyStore::file_only(dir.join("keys.toml"))));
+    let hub = Arc::new(AiHub::with_stores(engine.clone(), Settings::path()));
     let mut entry = BackendEntry {
-        config: BackendConfig { name: "OpenCode".into(), kind: BackendKind::AgentCli, model: "opencode".into(), base_url: None, ssh_host: None, enabled: true },
+        config: BackendConfig { name: "OpenCode".into(), kind: BackendKind::AgentCli, model: "opencode".into(), base_url: None, enabled: true },
         options: BackendOptions { cli_model: Some("test/old".into()), cli_thinking: Some(Effort::Low), ..Default::default() },
     };
-    hub.add_backend_with(entry.clone(), None).unwrap();
+    hub.add_backend_with(entry.clone()).unwrap();
     let mut app = CraftApp::new(engine.clone(), hub.clone());
     app.settings.mode = Mode::Experienced;
     app.settings.language = "de".into();
@@ -42,7 +42,7 @@ fn exit_save_preserves_latest_ai_and_pending_app_settings() {
     // Commit the newer selection through the hub, leaving the app's AI snapshot stale.
     entry.options.cli_model = Some("test/new".into());
     entry.options.cli_thinking = Some(Effort::Max);
-    hub.add_backend_with(entry.clone(), None).unwrap();
+    hub.add_backend_with(entry.clone()).unwrap();
     let mut latest_ai = engine.session().settings.ai.clone();
     assert_ne!(app.settings.ai, latest_ai);
     if std::env::var("CRAFT_ANYTHING_EXIT_SAVE_BUSY").as_deref() == Ok("true") {

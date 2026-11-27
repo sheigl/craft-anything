@@ -44,12 +44,12 @@ const fn a(ui: &'static str, does: &'static str, headless: Headless) -> Action {
 #[rustfmt::skip]
 const ACTIONS: &[Action] = &[
     // ---- Projects: making something --------------------------------------------------------
-    a("start_make",          "start a new project from the Home prompt",       Cli("rebuild <target> <request> --build-with --backend --generate-assets")),
+    a("start_make",          "start a new project from the Home prompt",       Cli("rebuild <target> <request> --build-with --backend")),
     a("New project › Work on my project", "edit a project the person already has, in place", Cli("rebuild <target> <request> --project-folder --existing")),
     a("set_backend_enabled", "turn an AI on or off",                           Cli("ai on <name> / ai off <name>")),
-    a("remove_backend",      "remove an AI and its key",                       Cli("ai remove <name>")),
+    a("remove_backend",      "remove an AI",                                   Cli("ai remove <name>")),
     a("set_agent_program",   "run an agent app from a program it isn't found as", Cli("ai program <name> <path>")),
-    a("set_agent_folder",    "keep Claude Code's sign-in in another folder (another account)", Cli("ai folder <name> <path>")),
+    a("set_agent_folder",    "keep an agent app's sign-in in another folder (another account)", Cli("ai folder <name> <path>")),
     a("refresh_projects",    "list the projects",                              Tool(&["project_list"])),
     a("remember_project",    "keep a project in a picked folder in the list",  Tool(&["rebuild_start"])),
     a("add_project_folder",  "list projects from another folder too",          Tool(&["settings_set"])),
@@ -77,22 +77,17 @@ const ACTIONS: &[Action] = &[
     a("add_pictures",        "pictures of the original for the builder",       Tool(&["rebuild_start"])),
     a("attach",              "attach pictures to the next message",            Pending { tool: None, why: "rebuild_note and rebuild_start take text; attachments with a message come next" }),
     a("paste_pictures",      "attach pictures from the clipboard (Ctrl+V)",    UiOnly("the clipboard belongs to the app; headless callers name picture files")),
-    a("raise_asset_budget",  "give a project another default budget for generated assets", Tool(&["project_assets_budget"])),
-    a("set_generate_assets", "let a game's builder generate pictures and 3D models, or not", Tool(&["project_assets_allow"])),
     a("Project › Open folder", "show the project folder in the file manager",  Tool(&["project_open_folder"])),
     a("Project › Details",   "switch to the Experienced workbench",            UiOnly("a view switch")),
 
-    // ---- Engines, Deep mode and assets --------------------------------------------------------
+    // ---- Engines and Deep mode ----------------------------------------------------------------
     a("refresh_game_engines","which game engines are on this computer",        Tool(&["engines_list"])),
     a("get_engine",          "download or install a game engine",              Tool(&["engines_install"])),
     a("get_ghidra",          "download Ghidra for Deep mode",                  Tool(&["engines_install"])),
     a("detect_game_engine",  "find the engine the original game was made with", Cli("rebuild <target> <request>")),
     a("set_deep",            "Clean room or Deep mode (Ghidra)",               Tool(&["settings_set"])),
-    a("check_asset_keys",    "which asset providers have a key set up",        Tool(&["assets_key_status"])),
-    a("save_asset_key",      "save an asset provider's key in the keychain",   Tool(&["assets_key_set"])),
-    a("remove_asset_key",    "forget an asset provider's key",                 Tool(&["assets_key_remove"])),
     a("Engine › Open",       "open Unity Hub or the Epic Games Launcher",      Tool(&["engines_app_open"])),
-    a("Download pages",      "open an engine's or fal.ai's download page",     UiOnly("a link; engines_install returns the page for vendor installs")),
+    a("Download pages",      "open an engine's download page",                 UiOnly("a link; engines_install returns the page for vendor installs")),
 
     // ---- Settings ----------------------------------------------------------------------------
     a("set_mode",            "Beginner or Experienced",                        Tool(&["settings_set"])),
@@ -103,7 +98,6 @@ const ACTIONS: &[Action] = &[
     a("Settings › Engine paths", "where external engines are",                 Tool(&["settings_set"])),
     a("Settings › Ask before running", "consent before running programs",     Tool(&["settings_set"])),
     a("Settings › Auto mode", "decide routine questions automatically",        Tool(&["settings_set"])),
-    a("Settings › Asset budget", "budget for generated assets",                Tool(&["settings_set"])),
     a("Settings (all)",      "see every setting",                              Tool(&["settings_show"])),
     a("Theme",               "light or dark",                                  UiOnly("a look, not a product action (it is stored in settings, so settings_set theme also works)")),
 
@@ -111,11 +105,9 @@ const ACTIONS: &[Action] = &[
     a("refresh_backends",    "the connected AI brains",                        Cli("ai list")),
     a("detect_backends",     "find AI on this computer",                       Cli("ai detect")),
     a("check_agent_connection", "check a selected local agent's executable and adapter sign-in", Cli("ai test <name>")),
-    a("add_backend",         "connect an AI brain",                            Cli("ai add <name> --kind --model --base-url --ssh-host --program --key-env --key-stdin")),
-    a("add_backend_with_options", "connect an SSH agent with a command given for that host", Cli("ai add <name> --kind --model --ssh-host --program")),
-    a("add_server",          "connect an AI server by its address",            Cli("ai add <name> --kind --base-url --key-env --key-stdin")),
-    a("save_backend_key",    "replace an API key saved in the app",            Cli("ai key <name> --key-env --key-stdin")),
-    a("remove_backend_key",  "forget an API key saved in the app",             Cli("ai key <name> --forget")),
+    a("add_backend",         "connect an AI brain",                            Cli("ai add <name> --kind --model --base-url --program")),
+    a("add_backend_with_options", "connect an AI with its program written out", Cli("ai add <name> --kind --model --program")),
+    a("add_server",          "connect an AI server by its address",            Cli("ai add <name> --kind --base-url")),
     a("pick_model",          "list the models an AI can use",                  Cli("ai model <name>")),
     a("set_model",           "change the model an AI uses",                    Cli("ai model <name> <model>")),
     a("set_requests_per_minute", "set an API backend's request rate",            Cli("ai request-rate <name> <requests-per-minute>")),
@@ -124,8 +116,6 @@ const ACTIONS: &[Action] = &[
     a("pick_agent_model",    "list an agent's visible models and thinking depths", Tool(&["ai_models_list"])),
     a("reload_agent_model",  "reload model-specific thinking choices",         Tool(&["ai_models_list"])),
     a("set_agent_model",     "choose an agent's model and thinking depth",     Tool(&["ai_model_set"])),
-    a("pick_model_options",  "discover context and reasoning for a model",     Tool(&["ai_model_options_show"])),
-    a("set_model_options",   "save a model's context and reasoning choices",   Tool(&["ai_model_options_set"])),
     a("choose_backend",      "pick the AI brain",                              Cli("chat <question> --backend")),
     a("set_role",            "choose which AI builds or extracts",             Cli("ai extractor <name>")),
 
@@ -154,7 +144,6 @@ const ACTIONS: &[Action] = &[
 const PLUMBING: &[(&str, &str)] = &[
     ("show_update_outcome_on_start", "native startup queues the previous helper result for the first window frame; no document action"),
     ("load_agent_model_catalog", "worker dispatch shared by the model picker and its reload action"),
-    ("check_backend_keys", "a worker that fills the saved-key status rows"),
     ("stuck_banner", "draws what the lock watchdog found; `sync::problems` and its log are the headless side"),
     ("act", "runs a button's tool on a worker (play, preview, open folder)"),
     ("waiting_question", "finds the question an answer is for"),

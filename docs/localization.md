@@ -132,7 +132,7 @@ assistance from the English source, so corrections from other speakers are welco
 
 Product, technology and mode names keep their spelling: **Clean room** and **Deep** stay in English
 because they name the two modes in the title bar, as do tool and engine names (Ghidra, Unity, Unreal,
-Godot, Claude Code). The terms the app itself translates follow one glossary: *construir* /
+Godot, OpenCode). The terms the app itself translates follow one glossary: *construir* /
 *construcción* (Build), *evidencia* (Evidence), *proyecto* (Project), *hallazgo* (finding),
 *objetivo* (target), *herramienta* (tool), *banco de trabajo* (workbench), *constructor* (builder),
 *Configuración* (Settings) and *Estudiar / Construir / Verificar / Listo* for

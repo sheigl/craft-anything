@@ -169,8 +169,8 @@ pub enum Done {
         path: PathBuf,
         result: Result<Value, ToolError>,
     },
-    /// What a scan found, and why an expected coding agent may be missing.
-    Detected(Vec<Detected>, Vec<craft_anything_ai::detect::DetectHint>),
+    /// What a scan found.
+    Detected(Vec<Detected>),
     AgentConnection(String, Result<String, String>),
     /// The configured backends, selected roles, options, and replaced programs (see [`backends`]).
     Backends(BackendSnapshot),
@@ -184,16 +184,8 @@ pub enum Done {
         context: craft_anything_ai::ModelContext,
         result: Result<Vec<craft_anything_ai::AgentModel>, ToolError>,
     },
-    ModelTuning {
-        name: String,
-        cli_model: Option<String>,
-        result: Result<craft_anything_ai::model_options::ModelTuning, ToolError>,
-    },
     ModelChanged {
         name: String,
-        result: Result<BackendSnapshot, ToolError>,
-    },
-    ModelOptionsSaved {
         result: Result<BackendSnapshot, ToolError>,
     },
     Picked {
@@ -237,24 +229,6 @@ pub enum Done {
         params: Value,
         result: Result<Value, ToolError>,
     },
-    /// Which asset providers have a key set up (provider id → stored).
-    AssetKeys(std::collections::BTreeMap<String, bool>),
-    /// Which API backends have a key saved in the app (backend name → stored; #1358), and the
-    /// check that asked: a result from before a save or another check is stale.
-    BackendKeys {
-        request: u64,
-        keys: std::collections::BTreeMap<String, bool>,
-    },
-    /// A saved-key mutation finished: the refreshed status, the error to report (if any), and the
-    /// key that was saved so a matching draft can be cleared.
-    BackendKeyResult {
-        request: u64,
-        name: String,
-        keys: std::collections::BTreeMap<String, bool>,
-        error: Option<String>,
-        saved_key: Option<String>,
-        forgot: bool,
-    },
     Wrote {
         what: String,
         path: Option<PathBuf>,
@@ -268,9 +242,6 @@ pub enum Done {
         /// address. A list of models to choose from belongs to this address, not to whatever the
         /// form shows when the answer arrives.
         address: String,
-        /// The remote command submitted with the add, trimmed; `None` when it carried none. A
-        /// draft edited while the SSH check runs is newer than this and must not be cleared.
-        submitted_command: Option<String>,
     },
     /// The projects folder was listed.
     Projects(Vec<craft_anything_engine::workspace::Workspace>),
@@ -308,15 +279,14 @@ pub enum Done {
     Nothing,
 }
 
-/// An AI server added by its address (Settings → AI): another computer's Ollama or LM Studio, or a
-/// service that speaks the OpenAI API.
+/// An AI server added by its address (Settings → AI): Ollama or LM Studio on another computer on
+/// your network, or any server that speaks the OpenAI API.
 #[derive(Debug, Clone, Default)]
 pub struct ServerForm {
     pub name: String,
     pub address: String,
     /// Empty: the one it has loaded, or its only chat model; with several, the person chooses.
     pub model: String,
-    pub key: String,
     /// The server being asked for its models (the job, its name, when it started); the form says
     /// it's connecting and for how long (#1429).
     pub connecting: Option<(u64, String, Instant)>,
@@ -365,36 +335,6 @@ pub struct TargetInfo {
     pub path: PathBuf,
     pub sha256: String,
     pub bytes: Arc<[u8]>,
-}
-
-/// Cached choices and editable values for one backend/model. Changes save immediately; controls
-/// stay in place while discovery or a save is pending, and failures retain a retryable state.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct ModelTuningDraft {
-    pub backend: String,
-    pub cli_model: Option<String>,
-    pub choices: Option<craft_anything_ai::model_options::ModelTuning>,
-    pub context: Option<craft_anything_ai::config::CliContext>,
-    #[serde(default)]
-    pub saving: bool,
-    #[serde(default)]
-    pub error: Option<String>,
-}
-
-impl ModelTuningDraft {
-    /// Drop an override the selected model does not advertise before presenting its controls.
-    pub fn set_choices(&mut self, choices: craft_anything_ai::model_options::ModelTuning) {
-        self.choices = Some(choices);
-        self.restore_context(self.context);
-    }
-
-    fn restore_context(&mut self, context: Option<craft_anything_ai::config::CliContext>) {
-        self.context = context.filter(|value| self.choices.as_ref().is_none_or(|choices| choices.context.iter().any(|choice| choice.value == *value)));
-    }
-
-    pub fn params(&self) -> craft_anything_ai::model_options::SetModelOptions {
-        craft_anything_ai::model_options::SetModelOptions { backend: self.backend.clone(), expected_cli_model: self.cli_model.clone(), context: self.context }
-    }
 }
 
 /// The last snapshot of the session, refreshed whenever the lock is free and something changed.
@@ -495,20 +435,15 @@ pub struct CraftApp {
     pub model_picker: Option<(String, Option<Vec<String>>)>,
     pub agent_model_picker: Option<builders::AgentModelPicker>,
     model_request: u64,
-    pub model_tuning: std::collections::BTreeMap<String, ModelTuningDraft>,
-    /// The current model/options save for each backend; an older completion cannot settle its controls.
-    model_save_jobs: std::collections::BTreeMap<String, u64>,
     /// The agent app whose program the file dialog is choosing.
     pub picking_program_for: Option<String>,
-    /// Claude Code folders being typed in Settings → AI, by AI, until they're saved.
+    /// Agent app folders being typed in Settings → AI, by AI, until they're saved.
     pub folder_inputs: std::collections::BTreeMap<String, String>,
     /// The backend the person chose to build with (Settings → AI), if any.
     pub builder: Option<String>,
     /// The backend chosen to take a game's files out in Deep mode, if any.
     pub extractor: Option<String>,
     pub detected: Option<Vec<Detected>>,
-    /// Why an expected coding agent may be missing, from the last scan.
-    pub detect_hints: Vec<craft_anything_ai::detect::DetectHint>,
     pub detecting: bool,
     /// Local agent checks: None while the worker runs, then a credential-free status or error.
     pub agent_connections: std::collections::BTreeMap<String, Option<Result<String, String>>>,
@@ -517,9 +452,7 @@ pub struct CraftApp {
     /// Counts AI choices, so an add that finishes later doesn't undo one made meanwhile.
     pub backend_choices: u64,
     pub log: Vec<LogLine>,
-    pub key_inputs: std::collections::BTreeMap<String, String>,
-    /// Settings → AI's "Add an AI by its address" form. Not kept with the UI state: its key goes
-    /// only to the keychain.
+    /// Settings → AI's "Add an AI by its address" form. Not kept with the UI state.
     pub server_form: ServerForm,
     /// Every project's rebuild in this window: working, waiting their turn, or finished.
     pub runs: craft_anything_ai::rebuild::RunSet,
@@ -571,24 +504,10 @@ pub struct CraftApp {
     /// Where Cargo builds, read from the session once, for finding the project's build by its
     /// files ([`project::Facts`]).
     pub cargo_env: craft_anything_engine::outputs::CargoEnv,
-    /// Which asset providers have a key set up, by provider id (`None` until checked; the keys
-    /// themselves never come into the app).
-    pub asset_keys: Option<std::collections::BTreeMap<String, bool>>,
-    /// Which API backends have a key saved in the app, by backend name (`None` until checked; the
-    /// keys themselves never come into the app). `backend_keys_request` drops a result from before
-    /// a save or a newer check.
-    pub backend_keys: Option<std::collections::BTreeMap<String, bool>>,
-    backend_keys_request: u64,
     /// The newest backends snapshot shown (`Done::Backends`): one read before it, from a job that
     /// finished later, is dropped, so a slow refresh can't put back what a save just changed.
     backends_read: u64,
-    /// What has been typed in each API backend's key field, kept across frames and after a failed
-    /// save.
-    pub backend_key_inputs: std::collections::BTreeMap<String, String>,
-    /// Backends whose key save or forget is still running: their key controls stay disabled so a
-    /// later action can't be overtaken by an earlier worker. Other backends keep working.
-    pub backend_key_pending: std::collections::BTreeSet<String>,
-    /// What the open project's files say (built result, pictures, assets, open questions), read
+    /// What the open project's files say (built result, pictures, open questions), read
     /// on a worker.
     pub facts: project::Facts,
     facts_reader: project::FactsReader,
@@ -673,20 +592,16 @@ impl CraftApp {
             model_picker: None,
             agent_model_picker: None,
             model_request: 0,
-            model_tuning: Default::default(),
-            model_save_jobs: Default::default(),
             picking_program_for: None,
             folder_inputs: Default::default(),
             builder: None,
             extractor: None,
             detected: None,
-            detect_hints: Vec::new(),
             detecting: false,
             agent_connections: Default::default(),
             agent_connection_jobs: Default::default(),
             backend_choices: 0,
             log: Vec::new(),
-            key_inputs: Default::default(),
             server_form: ServerForm::default(),
             runs: craft_anything_ai::rebuild::RunSet::new(craft_anything_engine::settings::BuildSettings::default().parallel),
             drafts: Default::default(),
@@ -713,12 +628,7 @@ impl CraftApp {
             kinds: craft_anything_ai::rebuild::KindRegistry::built_in(),
             game_engines: None,
             cargo_env,
-            asset_keys: None,
-            backend_keys: None,
-            backend_keys_request: 0,
             backends_read: 0,
-            backend_key_inputs: Default::default(),
-            backend_key_pending: Default::default(),
             facts: Default::default(),
             facts_reader: Default::default(),
             engine_flow: Default::default(),
@@ -1146,7 +1056,6 @@ impl CraftApp {
             ("project_play", Ok(v)) if !v["closed_at_once"].is_null() => self.toast(pins::quit_at_once(&v), true),
             ("project_play", Ok(_)) => self.toast(tr("Starting… it opens in its own window."), false),
             ("project_play", Err(e)) => self.toast(format!("{} {}", tr("Couldn't start it."), e.for_people()), true),
-            ("project_assets_budget" | "project_assets_allow", Ok(_)) => self.assets_changed(),
             ("rebuild_question_ask", r) => self.question_done(r),
             ("project_build_finish", Ok(v)) => {
                 if let Some(ws) = self.workspace.as_mut().filter(|w| v["project"].as_str().is_some_and(|p| w.root == std::path::Path::new(p))) {
@@ -1416,42 +1325,6 @@ impl CraftApp {
         self.jobs.spawn("Read AI settings", false, move |_| Ok(backends(&hub)));
     }
 
-    /// Find out which API backends have a key saved in the app, rather than only in the environment
-    /// (in the background: the keychain can be slow). Run after the backends are read.
-    pub fn check_backend_keys(&mut self) {
-        if self.headless {
-            return;
-        }
-        self.backend_keys_request = self.backend_keys_request.wrapping_add(1);
-        let (request, hub) = (self.backend_keys_request, self.hub.clone());
-        self.jobs.spawn("Read AI settings", false, move |_| Ok(Done::BackendKeys { request, keys: hub.stored_backend_keys() }));
-    }
-
-    /// Replace the key saved for an API backend, keeping the backend and its options (#1358).
-    pub fn save_backend_key(&mut self, name: String, key: String) {
-        self.backend_keys_request = self.backend_keys_request.wrapping_add(1);
-        self.backend_key_pending.insert(name.clone());
-        let (request, hub) = (self.backend_keys_request, self.hub.clone());
-        self.jobs.spawn(tr("Save the key"), true, move |_| {
-            let result = hub.set_backend_key(&name, &key);
-            let saved_key = result.is_ok().then(|| key.clone());
-            let error = result.err().map(|e| e.message);
-            Ok(Done::BackendKeyResult { request, name: name.clone(), keys: hub.stored_backend_keys(), error, saved_key, forgot: false })
-        });
-    }
-
-    /// Forget the key saved for an API backend, so the one in the environment is used again. The
-    /// backend itself stays.
-    pub fn remove_backend_key(&mut self, name: String) {
-        self.backend_keys_request = self.backend_keys_request.wrapping_add(1);
-        self.backend_key_pending.insert(name.clone());
-        let (request, hub) = (self.backend_keys_request, self.hub.clone());
-        self.jobs.spawn(tr("Forget the key"), true, move |_| {
-            let error = hub.remove_backend_key(&name).err().map(|e| e.message);
-            Ok(Done::BackendKeyResult { request, name: name.clone(), keys: hub.stored_backend_keys(), error, saved_key: None, forgot: true })
-        });
-    }
-
     /// Choose the backend that builds or extracts (`None`: its default).
     pub fn set_role(&mut self, role: craft_anything_ai::Role, name: Option<String>) {
         let hub = self.hub.clone();
@@ -1467,7 +1340,7 @@ impl CraftApp {
         }
         self.detecting = true;
         let hub = self.hub.clone();
-        self.jobs.spawn("Look for AI on this computer", true, move |_| Ok(Done::Detected(hub.detect(), hub.detect_hints())));
+        self.jobs.spawn("Look for AI on this computer", true, move |_| Ok(Done::Detected(hub.detect())));
     }
 
     /// Check a selected local agent through the headless API without blocking the UI.
@@ -1485,20 +1358,19 @@ impl CraftApp {
         self.agent_connection_jobs.insert(job, name);
     }
 
-    pub fn add_backend(&mut self, config: BackendConfig, key: Option<String>) {
-        self.add_backend_with_options(config, BackendOptions::default(), key);
+    pub fn add_backend(&mut self, config: BackendConfig) {
+        self.add_backend_with_options(config, BackendOptions::default());
     }
 
-    /// Add a backend with options (an SSH agent's remote command), cancellable with its job.
-    pub fn add_backend_with_options(&mut self, config: BackendConfig, options: BackendOptions, key: Option<String>) {
+    /// Add a backend with options, cancellable with its job.
+    pub fn add_backend_with_options(&mut self, config: BackendConfig, options: BackendOptions) {
         let hub = self.hub.clone();
         let name = config.name.clone();
         let choices = self.backend_choices;
-        let submitted_command = options.command.as_deref().map(str::trim).filter(|c| !c.is_empty()).map(str::to_string);
         self.jobs.spawn(i18n::trf("Connect {name}", &[("name", &name)]), true, move |j| {
             let entry = BackendEntry { config, options };
-            let result = hub.add_backend_with_until(entry, key, &j.cancel);
-            Ok(Done::BackendAdded { name, result, choices, address: String::new(), submitted_command })
+            let result = hub.add_backend_with_until(entry, &j.cancel);
+            Ok(Done::BackendAdded { name, result, choices, address: String::new() })
         });
     }
 
@@ -1594,13 +1466,12 @@ impl CraftApp {
                     self.view_dirty = true;
                     self.sign_in_known = None;
                 }
-                AgentEvent::TurnDone { backend, input_tokens, output_tokens, tokens_unknown, cost_usd, cost_is_estimate } => {
+                AgentEvent::TurnDone { backend, input_tokens, output_tokens, tokens_unknown } => {
                     self.view_dirty = true;
                     self.session_usage.tokens_incomplete |= tokens_unknown;
-                    self.session_usage.add_turn(input_tokens, output_tokens, cost_usd, cost_is_estimate);
-                    let cost = cost_usd.map(|c| format!(", ${c:.4}")).unwrap_or_default();
+                    self.session_usage.add_turn(input_tokens, output_tokens);
                     let usage = if tokens_unknown { "token count unknown".into() } else { format!("{input_tokens} in / {output_tokens} out") };
-                    self.log(false, format!("{backend}: {usage}{cost}"));
+                    self.log(false, format!("{backend}: {usage}"));
                 }
                 AgentEvent::Error { message, .. } => self.log(true, message),
                 _ => {}
@@ -1690,16 +1561,6 @@ impl CraftApp {
         self.extractor = extractor;
         self.backend_options = options;
         self.program_replaced = replaced;
-        self.model_tuning.retain(|name, state| {
-            let keep = self.backends.iter().any(|backend| backend.name == *name && craft_anything_ai::model_options::supported(backend))
-                && self.backend_options.get(name).and_then(|options| options.cli_model.as_ref()) == state.cli_model.as_ref();
-            if keep && !state.saving {
-                state.restore_context(self.backend_options.get(name).and_then(|options| options.cli_context));
-            }
-            keep
-        });
-        // Settings shows which backends have a saved key; the list may have changed.
-        self.check_backend_keys();
         true
     }
 
@@ -1707,18 +1568,6 @@ impl CraftApp {
     fn handle_done(&mut self, done: jobs::Finished<Done>) {
         let job = done.job;
         let checked_agent = self.agent_connection_jobs.remove(&job);
-        let model_save = self.model_save_jobs.iter().find_map(|(name, id)| (*id == job).then(|| name.clone()));
-        if let Some(name) = &model_save {
-            self.model_save_jobs.remove(name);
-            if let Some(state) = self.model_tuning.get_mut(name) {
-                state.saving = false;
-                if let Some(options) = self.backend_options.get(name)
-                    && options.cli_model == state.cli_model
-                {
-                    state.restore_context(options.cli_context);
-                }
-            }
-        }
         if self.saving == Some(job) {
             self.saving = None;
         }
@@ -1826,8 +1675,7 @@ impl CraftApp {
                     self.toast(e.for_people(), true);
                 }
             },
-            Done::Detected(d, hints) => {
-                self.detect_hints = hints;
+            Done::Detected(d) => {
                 self.detecting = false;
                 self.log(false, format!("Found {} AI option(s) on this computer", d.len()));
                 self.detected = Some(d);
@@ -1837,31 +1685,6 @@ impl CraftApp {
             }
             Done::Backends(snapshot) => {
                 self.apply_backends(snapshot);
-            }
-            Done::BackendKeys { request, keys } => {
-                if request == self.backend_keys_request {
-                    self.backend_keys = Some(keys);
-                }
-            }
-            Done::BackendKeyResult { request, name, keys, error, saved_key, forgot } => {
-                self.backend_key_pending.remove(&name);
-                if forgot && error.is_none() {
-                    self.backend_key_inputs.remove(&name);
-                } else if let Some(key) = saved_key
-                    && self.backend_key_inputs.get(&name).is_some_and(|draft| draft.trim() == key)
-                {
-                    self.backend_key_inputs.remove(&name);
-                }
-                if request == self.backend_keys_request {
-                    self.backend_keys = Some(keys);
-                } else {
-                    // A later check superseded this mutation and may have read before it landed.
-                    self.check_backend_keys();
-                }
-                if let Some(error) = error {
-                    self.log(true, error.clone());
-                    self.toast(error, true);
-                }
             }
             Done::ModelChoices { name, result } => match result {
                 // Kept only while the picker is still open for that AI.
@@ -1879,38 +1702,7 @@ impl CraftApp {
                     picker.result = Some(result.map_err(|e| e.for_people()));
                 }
             }
-            Done::ModelTuning { name, cli_model, result } => {
-                let current = self.backend_options.get(&name).and_then(|options| options.cli_model.clone());
-                if self.model_tuning.get(&name).is_some_and(|state| state.cli_model == cli_model) {
-                    if current != cli_model {
-                        self.model_tuning.remove(&name);
-                    } else {
-                        match result {
-                            Ok(choices) => {
-                                if let Some(draft) = self.model_tuning.get_mut(&name) {
-                                    draft.set_choices(choices);
-                                }
-                            }
-                            Err(error) => {
-                                if let Some(state) = self.model_tuning.get_mut(&name) {
-                                    state.error = Some(error.for_people());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            Done::ModelChanged { name, result } => match result {
-                Ok(snapshot) => {
-                    if self.apply_backends(snapshot) && model_save.as_deref() == Some(name.as_str()) {
-                        self.model_tuning.remove(&name);
-                    }
-                }
-                Err(error) => {
-                    self.toast(error.for_people(), true);
-                }
-            },
-            Done::ModelOptionsSaved { result } => match result {
+            Done::ModelChanged { name: _, result } => match result {
                 Ok(snapshot) => {
                     self.apply_backends(snapshot);
                 }
@@ -1918,17 +1710,12 @@ impl CraftApp {
                     self.toast(error.for_people(), true);
                 }
             },
-            Done::BackendAdded { name, result, choices, address, submitted_command } => match result {
+            Done::BackendAdded { name, result, choices, address } => match result {
                 Ok(()) => {
                     if self.server_form.name.trim() == name {
                         self.server_form = ServerForm::default();
                     }
                     self.toast(i18n::trf("{name} is ready", &[("name", &name)]), false);
-                    // Clear only the draft this add sent: a command edited while the check ran is
-                    // newer and stays.
-                    if self.state.remote_commands.get(&name).is_some_and(|draft| draft.trim() == submitted_command.as_deref().unwrap_or("")) {
-                        self.state.remote_commands.remove(&name);
-                    }
                     // Picking another AI (or none) while this one connected wins.
                     if choices == self.backend_choices {
                         self.select_backend(Some(name));
@@ -1997,7 +1784,6 @@ impl CraftApp {
             }
             Done::EngineGot { builder, installer } => self.engine_got(builder, installer),
             Done::GhidraGot => self.ghidra_got(),
-            Done::AssetKeys(keys) => self.asset_keys = Some(keys),
             Done::Wrote { what, path } => {
                 if let Some(p) = path {
                     self.toast(format!("{} {}", tr("Saved"), p.display()), false);
@@ -2078,7 +1864,6 @@ impl CraftApp {
                 self.refresh_backends();
                 self.refresh_projects();
                 self.refresh_game_engines();
-                self.check_asset_keys();
                 if !self.settings.first_run_done {
                     self.detect_backends();
                 }
@@ -2553,9 +2338,9 @@ mod backend_snapshot_tests {
         for (name, kind, model) in [
             ("First", craft_anything_ai::BackendKind::OpenaiCompatible, "first-old"),
             ("Second", craft_anything_ai::BackendKind::OpenaiCompatible, "second-old"),
-            ("Copilot", craft_anything_ai::BackendKind::AgentCli, "copilot"),
+            ("Agent", craft_anything_ai::BackendKind::AgentCli, "opencode"),
         ] {
-            app.hub.add_backend(BackendConfig { name: name.into(), kind, model: model.into(), base_url: None, ssh_host: None, enabled: true }, None).unwrap();
+            app.hub.add_backend(BackendConfig { name: name.into(), kind, model: model.into(), base_url: None, enabled: true }).unwrap();
         }
         let mut app = app;
         app.handle_done(jobs::Finished { job: 0, result: Ok(backends(&app.hub)) });
@@ -2585,16 +2370,8 @@ mod backend_snapshot_tests {
         }
     }
 
-    fn options(context: craft_anything_ai::config::CliContext) -> craft_anything_ai::model_options::SetModelOptions {
-        craft_anything_ai::model_options::SetModelOptions { backend: "Copilot".into(), expected_cli_model: None, context: Some(context) }
-    }
-
     fn shown_model<'a>(app: &'a CraftApp, name: &str) -> &'a str {
         &app.backends.iter().find(|backend| backend.name == name).unwrap().model
-    }
-
-    fn tuning(context: craft_anything_ai::config::CliContext) -> ModelTuningDraft {
-        ModelTuningDraft { backend: "Copilot".into(), cli_model: None, choices: None, context: Some(context), saving: false, error: None }
     }
 
     #[test]
@@ -2621,28 +2398,6 @@ mod backend_snapshot_tests {
     }
 
     #[test]
-    fn a_model_options_save_outnumbers_a_refresh_read_before_it() {
-        let mut app = configured_app();
-        let old = backends(&app.hub);
-        app.set_model_options(options(craft_anything_ai::config::CliContext::Long));
-        let saved = take_last_job(&mut app);
-        app.handle_done(saved);
-        app.handle_done(jobs::Finished { job: 0, result: Ok(old) });
-        assert_eq!(app.backend_options["Copilot"].cli_context, Some(craft_anything_ai::config::CliContext::Long));
-    }
-
-    #[test]
-    fn a_delayed_options_result_cannot_replace_a_newer_snapshot() {
-        let mut app = configured_app();
-        app.set_model_options(options(craft_anything_ai::config::CliContext::Long));
-        let delayed = take_last_job(&mut app);
-        app.hub.set_model_options(&options(craft_anything_ai::config::CliContext::Standard)).unwrap();
-        app.handle_done(jobs::Finished { job: 0, result: Ok(backends(&app.hub)) });
-        app.handle_done(delayed);
-        assert_eq!(app.backend_options["Copilot"].cli_context, Some(craft_anything_ai::config::CliContext::Standard));
-    }
-
-    #[test]
     fn model_saves_on_different_backends_survive_reversed_results() {
         let mut app = configured_app();
         app.set_model("First", "first-new");
@@ -2665,150 +2420,14 @@ mod backend_snapshot_tests {
         assert!(app.state.toasts.iter().any(|(message, error)| *error && message.contains("Name a model")));
     }
 
-    #[test]
-    fn an_older_options_result_does_not_settle_a_newer_save() {
-        use craft_anything_ai::config::CliContext::{Long, Standard};
-        let mut app = configured_app();
-        app.model_tuning.insert("Copilot".into(), tuning(Long));
-        app.set_model_options(options(Long));
-        let old = take_last_job(&mut app);
-        app.model_tuning.get_mut("Copilot").unwrap().context = Some(Standard);
-        app.set_model_options(options(Standard));
-        let new = take_last_job(&mut app);
-
-        app.handle_done(old);
-        assert!(app.model_tuning["Copilot"].saving, "the newer worker still owns the controls");
-        assert_eq!(app.model_tuning["Copilot"].context, Some(Standard));
-        app.handle_done(new);
-        assert!(!app.model_tuning["Copilot"].saving);
-        assert_eq!(app.model_tuning["Copilot"].context, Some(Standard));
-        assert_eq!(app.backend_options["Copilot"].cli_context, Some(Standard));
-    }
-
-    #[test]
-    fn a_superseded_options_save_settles_to_the_newest_shown_values() {
-        use craft_anything_ai::config::CliContext::{Long, Standard};
-        let mut app = configured_app();
-        app.model_tuning.insert("Copilot".into(), tuning(Long));
-        app.set_model_options(options(Long));
-        let delayed = take_last_job(&mut app);
-        app.hub.set_model_options(&options(Standard)).unwrap();
-        app.handle_done(jobs::Finished { job: 0, result: Ok(backends(&app.hub)) });
-
-        app.handle_done(delayed);
-        assert!(!app.model_tuning["Copilot"].saving);
-        assert_eq!(app.model_tuning["Copilot"].context, Some(Standard));
-    }
-
-    fn context_choices(values: Option<Vec<craft_anything_ai::config::CliContext>>) -> ModelTuningDraft {
-        let mut draft = tuning(craft_anything_ai::config::CliContext::Long);
-        if let Some(values) = values {
-            draft.set_choices(craft_anything_ai::model_options::ModelTuning {
-                model: "test-model".into(),
-                context: values
-                    .into_iter()
-                    .map(|value| craft_anything_ai::model_options::ModelOption { value, label: "Context".into(), description: None })
-                    .collect(),
-                reasoning: Vec::new(),
-            });
-        }
-        draft
-    }
-
-    #[test]
-    fn a_refreshed_context_respects_loaded_model_choices() {
-        use craft_anything_ai::config::CliContext::{Long, Standard};
-        for (choices, expected) in [(None, Some(Long)), (Some(vec![Long]), Some(Long)), (Some(vec![Standard]), None), (Some(Vec::new()), None)] {
-            let mut app = configured_app();
-            app.hub.set_model_options(&options(Long)).unwrap();
-            let draft = context_choices(choices);
-            app.model_tuning.insert("Copilot".into(), draft);
-            app.handle_done(jobs::Finished { job: 0, result: Ok(backends(&app.hub)) });
-            assert_eq!(app.model_tuning["Copilot"].params().context, expected);
-            assert_eq!(app.backend_options["Copilot"].cli_context, Some(Long), "discovery filters controls, not the saved configuration");
-        }
-    }
-
-    #[test]
-    fn a_settled_context_respects_loaded_model_choices() {
-        use craft_anything_ai::config::CliContext::{Long, Standard};
-        for (choices, expected) in [(None, Some(Long)), (Some(vec![Long]), Some(Long)), (Some(vec![Standard]), None), (Some(Vec::new()), None)] {
-            let mut app = configured_app();
-            let mut draft = context_choices(choices);
-            draft.context = None;
-            app.model_tuning.insert("Copilot".into(), draft);
-            app.set_model_options(craft_anything_ai::model_options::SetModelOptions { backend: "Copilot".into(), expected_cli_model: None, context: None });
-            let delayed = take_last_job(&mut app);
-            app.hub.set_model_options(&options(Long)).unwrap();
-            app.handle_done(jobs::Finished { job: 0, result: Ok(backends(&app.hub)) });
-            app.handle_done(delayed);
-            assert!(!app.model_tuning["Copilot"].saving);
-            assert_eq!(app.model_tuning["Copilot"].params().context, expected);
-            assert_eq!(app.backend_options["Copilot"].cli_context, Some(Long));
-        }
-    }
-
-    #[test]
-    fn a_delayed_model_result_keeps_controls_for_the_newer_backend_configuration() {
-        let mut app = configured_app();
-        app.set_model("First", "intermediate-model");
-        let delayed = take_last_job(&mut app);
-        // A later configuration read replaced this API backend with a CLI backend. Its model
-        // controls must survive the older API save's result; no installed CLI is needed here.
-        let mut config = app.backends.iter().find(|backend| backend.name == "First").unwrap().clone();
-        config.kind = craft_anything_ai::BackendKind::AgentCli;
-        config.model = "copilot".into();
-        app.hub
-            .add_backend_with(
-                craft_anything_ai::BackendEntry {
-                    config,
-                    options: craft_anything_ai::BackendOptions { cli_model: Some("newest-model".into()), ..Default::default() },
-                },
-                None,
-            )
-            .unwrap();
-        app.handle_done(jobs::Finished { job: 0, result: Ok(backends(&app.hub)) });
-        let mut draft = tuning(craft_anything_ai::config::CliContext::Long);
-        draft.backend = "First".into();
-        draft.cli_model = Some("newest-model".into());
-        draft.error = Some("Fresh discovery".into());
-        app.model_tuning.insert("First".into(), draft);
-
-        app.handle_done(delayed);
-        assert_eq!(app.backend_options["First"].cli_model.as_deref(), Some("newest-model"));
-        assert_eq!(app.model_tuning["First"].error.as_deref(), Some("Fresh discovery"));
-    }
-
-    #[test]
-    fn a_rejected_options_save_restores_the_controls_and_reports_the_error() {
-        let mut app = configured_app();
-        app.model_tuning.insert("Copilot".into(), tuning(craft_anything_ai::config::CliContext::Long));
-        let mut params = options(craft_anything_ai::config::CliContext::Long);
-        params.expected_cli_model = Some("a-model-that-is-no-longer-selected".into());
-        app.set_model_options(params);
-        let failed = take_last_job(&mut app);
-
-        app.handle_done(failed);
-        assert!(!app.model_tuning["Copilot"].saving);
-        assert_eq!(app.model_tuning["Copilot"].context, None);
-        assert_eq!(app.backend_options["Copilot"].cli_context, None);
-        assert!(app.state.toasts.iter().any(|(_, error)| *error));
-    }
-
     /// A backends snapshot read before the one already shown (a slow refresh finishing after a
     /// save's) is dropped, so it can't put back what the save changed.
     #[test]
     fn an_older_backends_snapshot_does_not_replace_a_newer_one() {
         let mut app = demo::app(demo::engine(Mode::Experienced, true));
         let snapshot = |read: u64, name: &str| {
-            let backend = BackendConfig {
-                name: name.into(),
-                kind: craft_anything_ai::BackendKind::AgentCli,
-                model: "claude-code".into(),
-                base_url: None,
-                ssh_host: None,
-                enabled: true,
-            };
+            let backend =
+                BackendConfig { name: name.into(), kind: craft_anything_ai::BackendKind::AgentCli, model: "opencode".into(), base_url: None, enabled: true };
             Done::Backends(BackendSnapshot {
                 read,
                 backends: vec![backend],

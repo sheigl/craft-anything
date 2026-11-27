@@ -1,5 +1,5 @@
-//! Starting a project from a request: the target, the folder, the stack the person asked for, the
-//! asset budget from settings and whether assets may be generated. Shared by the CLI's `rebuild` and the `rebuild_start` tool.
+//! Starting a project from a request: the target, the folder and the stack the person asked for.
+//! Shared by the CLI's `rebuild` and the `rebuild_start` tool.
 
 use super::*;
 use craft_anything_engine::Settings;
@@ -45,41 +45,26 @@ pub fn attached_request(attached: bool, request: &str) -> Option<String> {
     attached.then(|| request.to_string())
 }
 
-/// What a created project starts with: its stack, the asset budget from settings, whether its
-/// pictures and models may be generated, and its builder. A folder that already held a project
-/// keeps all of them; attaching never rewrites what the person set.
-pub fn apply_new_project_fields(
-    ws: &mut Workspace,
-    attached: bool,
-    stack: Option<&str>,
-    budget: f64,
-    generate_assets: bool,
-    builder: Option<&str>,
-) -> Result<(), ToolError> {
+/// What a created project starts with: its stack and its builder. A folder that already held a
+/// project keeps them; attaching never rewrites what the person set.
+pub fn apply_new_project_fields(ws: &mut Workspace, attached: bool, stack: Option<&str>, builder: Option<&str>) -> Result<(), ToolError> {
     if attached {
         return Ok(());
     }
     if let Some(name) = stack {
         ws.manifest.stack = name.to_string();
     }
-    ws.set_person(|m| {
-        m.asset_budget_usd = budget;
-        m.generate_assets = generate_assets;
-        m.builder = builder.map(str::to_string);
-    })
+    ws.set_person(|m| m.builder = builder.map(str::to_string))
 }
 
 /// A new project for `request` about `target` (a web address, an absolute path, or `-` for none),
-/// at `place`, with the stack the person
-/// picked (`build_with`), the asset budget from settings, and `generate_assets`: the person lets the
-/// builder generate pictures and 3D models.
+/// at `place`, with the stack the person picked (`build_with`).
 pub fn new_project(
     settings: &Settings,
     target: &str,
     request: &str,
     place: Place,
     build_with: Option<&str>,
-    generate_assets: bool,
     builder: Option<&str>,
 ) -> Result<Workspace, ToolError> {
     let stack = build_with.map(self::build_with).transpose()?;
@@ -103,6 +88,6 @@ pub fn new_project(
             }
         }
     };
-    apply_new_project_fields(&mut ws, attached, stack.map(|s| s.name.as_str()), settings.assets.budget(), generate_assets, builder)?;
+    apply_new_project_fields(&mut ws, attached, stack.map(|s| s.name.as_str()), builder)?;
     Ok(ws)
 }

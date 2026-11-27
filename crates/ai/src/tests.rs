@@ -17,70 +17,6 @@ fn an_ais_own_timeout_bounds_its_streamed_answer() {
     assert_eq!(stream_limit(&with(Some(2700))), Some(std::time::Duration::from_secs(2700)));
 }
 
-/// #1225: with no session id saved (a backend added before there was one, or found from an
-/// environment key), OpenCode Go still gets its session header, the same on every request.
-#[test]
-fn opencode_go_gets_a_session_header_without_a_saved_id() {
-    let (h, _d) = hub();
-    assert!(h.config().install_id.is_none(), "nothing saved");
-    let id = h.session_id();
-    assert!(!id.is_empty());
-    assert_eq!(h.session_id(), id, "the same for every request of this run");
-    let client = compatible_client("OpenCode Go", openai::OPENCODE_GO_BASE, Some("sk-test".into()), "m", &id);
-    assert!(client.extra_headers.iter().any(|(name, value)| *name == openai::OPENCODE_GO_SESSION_HEADER && *value == id), "{:?}", client.extra_headers);
-}
-
-/// #1225: a saved OpenCode Go backend with no id (one from an older version, or a copied config)
-/// gets one at startup, once, and keeps it after a restart. A hub with no Go backend makes none.
-#[test]
-fn a_saved_opencode_go_backend_gets_one_stable_session_id_at_startup() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("config.toml");
-    let keys = || KeyStore::file_only(dir.path().join("ai-keys.toml"));
-    // A hub whose session starts from the settings file, as the app and the CLI do.
-    let started = |path: &std::path::Path| {
-        let mut session = craft_anything_engine::testing::session();
-        session.settings = craft_anything_engine::Settings::load_from(path);
-        AiHub::with_stores(Arc::new(Engine::new(session)), path.to_path_buf(), keys())
-    };
-    let saved_id = || AiConfig::from_table(&craft_anything_engine::Settings::load_from(&path).ai).unwrap().install_id;
-
-    // A Go backend saved the way an older version did: no id in the file.
-    let first = started(&path);
-    add(&first, "OpenCode Go (subscription)", BackendKind::OpenaiCompatible, openai::OPENCODE_GO_BASE, Some("sk-test"));
-    let kept = std::fs::read_to_string(&path).unwrap();
-    std::fs::write(&path, kept.lines().filter(|l| !l.trim_start().starts_with("install_id")).collect::<Vec<_>>().join("\n")).unwrap();
-    assert!(saved_id().is_none(), "the test starts without an id");
-
-    let startup = started(&path);
-    assert!(startup.ensure_session_id().unwrap(), "one is made and saved");
-    let id = saved_id().expect("saved to the settings file");
-    assert!(id.starts_with("craft-"), "{id}");
-    assert!(!startup.ensure_session_id().unwrap(), "made once, not again on the next start");
-    assert_eq!(saved_id().as_deref(), Some(id.as_str()));
-    assert_eq!(started(&path).session_id(), id, "the same id after a restart");
-
-    // No Go backend, no id.
-    let other_dir = tempfile::tempdir().unwrap();
-    let other_path = other_dir.path().join("config.toml");
-    let plain = AiHub::with_stores(
-        Arc::new(Engine::new(craft_anything_engine::testing::session())),
-        other_path.clone(),
-        KeyStore::file_only(other_dir.path().join("ai-keys.toml")),
-    );
-    add(&plain, "Claude", BackendKind::Anthropic, "https://api.anthropic.com", Some("sk-test"));
-    assert!(!plain.ensure_session_id().unwrap());
-    assert!(AiConfig::from_table(&craft_anything_engine::Settings::load_from(&other_path).ai).unwrap().install_id.is_none());
-}
-
-/// The model list lives at /v1 on the service root, not under the chat path's /openai/v1.
-#[test]
-fn opencode_go_lists_models_at_the_documented_url() {
-    assert_eq!(format!("{}/models", opencode_go_models_base(openai::OPENCODE_GO_BASE)), "https://opencode.ai/inference/go/v1/models");
-    assert_eq!(opencode_go_models_base("https://opencode.ai/inference/go/openai/v1/"), "https://opencode.ai/inference/go/v1");
-    assert_eq!(opencode_go_models_base("http://127.0.0.1:11434/v1"), "http://127.0.0.1:11434/v1");
-}
-
 #[derive(Debug, Clone)]
 struct Seen {
     path: String,
@@ -141,8 +77,9 @@ fn mock(responses: Vec<(u16, &'static str, String)>) -> (String, Arc<Mutex<Vec<S
             s2.lock().unwrap().push(Seen { path, headers, body });
             let mut w = stream;
             let reason = if status == 200 { "OK" } else { "Error" };
-            write!(w, "HTTP/1.1 {status} {reason}\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len()).unwrap();
-            w.flush().unwrap();
+            // A client that hangs up early (a cancelled request) must not take the server down.
+            let _ = write!(w, "HTTP/1.1 {status} {reason}\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len());
+            let _ = w.flush();
         }
     });
     (url, seen)
@@ -170,298 +107,18 @@ pub(crate) fn serve(status: &'static str, body: &'static str) -> String {
     base
 }
 
-/// #62: an agent for an SSH host is added only when the host has its program; a refused add
-/// saves nothing, and an agent on this computer is not checked remotely.
-#[test]
-fn an_ssh_agent_is_checked_before_it_is_added() {
-    let (h, _d) = hub();
-    let config = |name: &str| BackendConfig {
-        name: name.into(),
-        kind: BackendKind::AgentCli,
-        model: "claude-code".into(),
-        base_url: None,
-        ssh_host: Some("pi5".into()),
-        enabled: true,
-    };
-    let mut asked = Vec::new();
-    let refused = h.add_backend_with_check(
-        BackendEntry { config: config("Claude on pi5"), options: BackendOptions::default() },
-        None,
-        &CancelToken::default(),
-        |host, program, _| {
-            asked.push((host.to_string(), program.to_string()));
-            Err(ToolError::new(ErrorCode::EngineMissing, "not installed"))
-        },
-    );
-    assert!(refused.is_err());
-    assert_eq!(asked, [("pi5".to_string(), "claude".to_string())], "the host and its program are checked");
-    assert!(h.config().backends.is_empty(), "a refused agent saves nothing");
-    // A command given for that host is the one checked, so the default name need not be there;
-    // surrounding spaces on the host are not saved as another name for it.
-    let mut custom = None;
-    let mut seen_host = None;
-    let mut custom_config = config("Claude on pi5");
-    custom_config.ssh_host = Some(" pi5 ".into());
-    let with_command = BackendOptions { command: Some("/opt/claude/bin/claude".into()), ..Default::default() };
-    let added = h.add_backend_with_check(BackendEntry { config: custom_config, options: with_command }, None, &CancelToken::default(), |host, program, _| {
-        seen_host = Some(host.to_string());
-        custom = Some(program.to_string());
-        Ok(())
-    });
-    assert!(added.is_ok());
-    assert_eq!(seen_host.as_deref(), Some("pi5"), "the host is checked as saved");
-    assert_eq!(custom.as_deref(), Some("/opt/claude/bin/claude"));
-    let saved = h.config().backends.into_iter().find(|b| b.config.name == "Claude on pi5").expect("the added agent");
-    assert_eq!(saved.config.ssh_host.as_deref(), Some("pi5"), "the trimmed host is saved");
-    // An agent on this computer is not checked on a host.
-    let local = BackendConfig { name: "Local".into(), kind: BackendKind::AgentCli, model: "claude-code".into(), base_url: None, ssh_host: None, enabled: true };
-    let mut checked = false;
-    h.add_backend_with_check(BackendEntry { config: local, options: BackendOptions::default() }, None, &CancelToken::default(), |_, _, _| {
-        checked = true;
-        Ok(())
-    })
-    .unwrap();
-    assert!(!checked, "a local agent needs no remote check");
-}
-
-/// A host that ssh would read as an option, or an alias that leads to a git server, is refused
-/// before any ssh run: the person typed it, and neither can run an agent.
-#[test]
-fn an_ssh_host_that_looks_like_an_option_or_names_a_git_server_is_refused() {
-    let (h, _d) = hub();
-    let config = |name: &str, host: &str| BackendConfig {
-        name: name.into(),
-        kind: BackendKind::AgentCli,
-        model: "claude-code".into(),
-        base_url: None,
-        ssh_host: Some(host.into()),
-        enabled: true,
-    };
-    let mut checked = false;
-    let dash = h
-        .add_backend_with_check(
-            BackendEntry { config: config("Dash", "-oProxyCommand=touch /tmp/craft-anything-ssh-test"), options: BackendOptions::default() },
-            None,
-            &CancelToken::default(),
-            |_, _, _| {
-                checked = true;
-                Ok(())
-            },
-        )
-        .unwrap_err();
-    assert!(dash.message.contains("can't begin with a '-'"), "{}", dash.message);
-    assert!(!checked, "the host never reaches ssh");
-    assert!(crate::ssh::is_git_server("github.com"), "the fixture names a git server");
-    let git = h
-        .add_backend_with_check(
-            BackendEntry { config: config("Git server", "github.com"), options: BackendOptions::default() },
-            None,
-            &CancelToken::default(),
-            |_, _, _| {
-                checked = true;
-                Ok(())
-            },
-        )
-        .unwrap_err();
-    assert!(git.message.contains("git server"), "{}", git.message);
-    assert!(!checked, "a git alias never reaches ssh");
-}
-
-/// A Connect job cancelled during the remote check saves nothing.
-#[test]
-fn a_cancelled_connect_does_not_save_an_ssh_agent() {
-    let (h, _d) = hub();
-    let config = BackendConfig {
-        name: "Claude on pi5".into(),
-        kind: BackendKind::AgentCli,
-        model: "claude-code".into(),
-        base_url: None,
-        ssh_host: Some("pi5".into()),
-        enabled: true,
-    };
-    let stop = CancelToken::default();
-    let inside = stop.clone();
-    let result = h.add_backend_with_check(BackendEntry { config, options: BackendOptions::default() }, Some("sk-test".into()), &stop, move |_, _, _| {
-        inside.cancel();
-        Ok(())
-    });
-    assert_eq!(result.unwrap_err().code, ErrorCode::Cancelled);
-    assert!(h.config().backends.is_empty(), "a cancelled check saves nothing");
-    assert!(h.keys.get("Claude on pi5").is_none(), "a cancelled check stores no key");
-}
-
-/// The remote check's exit status becomes a message a person can act on, with the exact command.
-#[test]
-fn an_ssh_agent_check_names_the_command_to_run() {
-    let out = |code| craft_anything_platform::Output {
-        code,
-        success: code == Some(0),
-        stdout: Vec::new(),
-        stderr: Vec::new(),
-        stdout_tail: Vec::new(),
-        stderr_tail: Vec::new(),
-        stdout_truncated: false,
-        stderr_truncated: false,
-        duration: Duration::ZERO,
-    };
-    assert!(remote_check_outcome("pi5", "claude", Ok(out(Some(0)))).is_ok());
-    let missing = remote_check_outcome("pi5", "claude", Ok(out(Some(127)))).unwrap_err();
-    assert_eq!(missing.code, ErrorCode::EngineMissing);
-    assert!(missing.message.contains("claude wasn't found on pi5"), "{}", missing.message);
-    assert!(missing.remediation.unwrap().contains("Install it there"));
-    // A program that ran and exited non-zero is installed: a `--version` may exit 1 or 126.
-    for code in [1, 126] {
-        assert!(remote_check_outcome("pi5", "claude", Ok(out(Some(code)))).is_ok(), "exit {code} without a launch failure isn't a missing agent");
-    }
-    // A shell's 126 for a file it found but couldn't execute is a launch failure, not the
-    // program's own exit status.
-    let not_executable = craft_anything_platform::Output {
-        stderr: b"/opt/claude: Permission denied\n".to_vec(),
-        stderr_tail: b"/opt/claude: Permission denied\n".to_vec(),
-        ..out(Some(126))
-    };
-    let not_executable = remote_check_outcome("pi5", "/opt/claude", Ok(not_executable)).unwrap_err();
-    assert!(not_executable.message.contains("couldn't be run"), "{}", not_executable.message);
-    assert!(not_executable.remediation.unwrap().contains("executable"));
-    let wrong_format = craft_anything_platform::Output {
-        stderr: b"/bin/sh: 1: /opt/claude: Exec format error\n".to_vec(),
-        stderr_tail: b"/bin/sh: 1: /opt/claude: Exec format error\n".to_vec(),
-        ..out(Some(126))
-    };
-    let wrong_format = remote_check_outcome("pi5", "/opt/claude", Ok(wrong_format)).unwrap_err();
-    assert!(wrong_format.message.contains("couldn't be run"), "{}", wrong_format.message);
-    let own_126 = craft_anything_platform::Output { stderr: b"claude: bad option\n".to_vec(), stderr_tail: b"claude: bad option\n".to_vec(), ..out(Some(126)) };
-    assert!(remote_check_outcome("pi5", "claude", Ok(own_126)).is_ok(), "the program itself exited 126");
-    // ssh's own failures say what to fix, and show ssh's message rather than guessing.
-    let refused = craft_anything_platform::Output {
-        stderr: b"me@pi5: Permission denied (publickey).\n".to_vec(),
-        stderr_tail: b"me@pi5: Permission denied (publickey).\n".to_vec(),
-        ..out(Some(255))
-    };
-    let refused = remote_check_outcome("pi5", "claude", Ok(refused)).unwrap_err();
-    assert!(refused.message.contains("login was refused"), "{}", refused.message);
-    assert!(refused.remediation.unwrap().contains("ssh key"));
-    let unreachable = remote_check_outcome("pi5", "claude", Ok(out(Some(255)))).unwrap_err();
-    assert!(unreachable.message.contains("Couldn't reach pi5"), "a connection failure isn't read as a missing agent: {}", unreachable.message);
-    let timed_out = remote_check_outcome("pi5", "claude", Err(ToolError::new(ErrorCode::TimedOut, "timed out"))).unwrap_err();
-    assert!(timed_out.remediation.unwrap().contains("didn't answer within 15 seconds"));
-    // A missing local ssh keeps the platform's own remediation; the remote host isn't the fault.
-    let missing_ssh = remote_check_outcome(
-        "pi5",
-        "claude",
-        Err(ToolError::new(ErrorCode::EngineMissing, "ssh isn't installed or isn't on your PATH.").with_remediation("Install OpenSSH.")),
-    )
-    .unwrap_err();
-    assert_eq!(missing_ssh.remediation.as_deref(), Some("Install OpenSSH."));
-}
-
-/// The check itself runs the ssh program it is given, so its wiring is covered with a stand-in
-/// for ssh: its exit status and message are what the person's error is built from.
-#[cfg(unix)]
-#[test]
-fn the_remote_check_runs_the_ssh_program_and_reads_its_exit() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
-    let ssh = |name: &str, code: i32, message: &str| {
-        let path = dir.path().join(name);
-        std::fs::write(&path, format!("#!/bin/sh\nprintf '%s\\n' {} >&2\nexit {code}\n", crate::ssh::shell_quote(message))).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        path
-    };
-    assert!(crate::verify_remote_agent_with(&ssh("ok", 0, ""), "pi5", "claude", &CancelToken::default()).is_ok());
-    let missing = crate::verify_remote_agent_with(&ssh("missing", 127, "sh: claude: command not found"), "pi5", "claude", &CancelToken::default()).unwrap_err();
-    assert!(missing.message.contains("claude wasn't found on pi5"), "{}", missing.message);
-    let refused =
-        crate::verify_remote_agent_with(&ssh("refused", 255, "me@pi5: Permission denied (publickey)."), "pi5", "claude", &CancelToken::default()).unwrap_err();
-    assert!(refused.message.contains("login was refused"), "{}", refused.message);
-    let installed = crate::verify_remote_agent_with(&ssh("version-failed", 1, "claude: unknown option"), "pi5", "claude", &CancelToken::default());
-    assert!(installed.is_ok(), "a program that ran and exited 1 is installed");
-    // A missing program on this computer isn't blamed on the remote host.
-    let no_ssh = crate::verify_remote_agent_with(std::path::Path::new("definitely-not-ssh-xyz"), "pi5", "claude", &CancelToken::default()).unwrap_err();
-    assert_eq!(no_ssh.code, ErrorCode::EngineMissing);
-    assert!(no_ssh.message.contains("definitely-not-ssh-xyz"), "{}", no_ssh.message);
-    assert!(!no_ssh.remediation.unwrap_or_default().contains("remote host"), "the local install remediation is kept");
-}
-
 /// #48: a coding agent's test only runs `--version`, and its report says so.
 #[test]
 fn a_coding_agent_test_says_it_only_checked_the_version() {
     let (h, _d) = hub();
-    let config = BackendConfig { name: "Agent".into(), kind: BackendKind::AgentCli, model: "opencode".into(), base_url: None, ssh_host: None, enabled: true };
+    let config = BackendConfig { name: "Agent".into(), kind: BackendKind::AgentCli, model: "opencode".into(), base_url: None, enabled: true };
     // cargo stands in for the agent's program: it's there wherever these tests run.
     let options = BackendOptions { command: Some("cargo".into()), ..Default::default() };
-    h.add_backend_with(BackendEntry { config, options }, None).unwrap();
+    h.add_backend_with(BackendEntry { config, options }).unwrap();
     let r = h.test_backend("Agent").unwrap();
     assert!(r.version_only && r.reply.starts_with("cargo "), "{r:?}");
     assert_eq!(serde_json::to_value(&r).unwrap()["version_only"], true, "the CLI's ai test prints it");
     assert_eq!((r.program.as_deref(), r.saved_program_replaced), (Some("cargo"), None), "the saved program ran");
-}
-
-#[cfg(unix)]
-#[test]
-/// The selected Codex CLI checks sign-in without a prompt or exposing raw status output.
-fn codex_connection_test_checks_login_without_sending_a_prompt() {
-    use std::os::unix::fs::PermissionsExt;
-    let (h, _d) = hub();
-    let dir = tempfile::tempdir().unwrap();
-    let program = dir.path().join("codex");
-    let signed_in = dir.path().join("connected");
-    let script = format!(
-        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo codex-test; exit 0; fi\nif [ \"$1\" = login ] && [ \"$2\" = status ]; then\n if [ -f '{}' ]; then echo 'Logged in using ChatGPT LOGIN_STATUS_TEST_ONLY' >&2; exit 0; fi\n echo 'Not logged in' >&2; exit 1\nfi\nexit 99\n",
-        signed_in.display()
-    );
-    std::fs::write(&program, script).unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let config = BackendConfig { name: "Codex test".into(), kind: BackendKind::AgentCli, model: "codex".into(), base_url: None, ssh_host: None, enabled: true };
-    let options = BackendOptions { command: Some(program.display().to_string()), ..Default::default() };
-    h.add_backend_with(BackendEntry { config, options }, None).unwrap();
-    let error = h.test_backend("Codex test").unwrap_err();
-    assert!(error.message.contains("not signed in"));
-    assert!(error.remediation.unwrap().contains("Sign in with ChatGPT"));
-    std::fs::write(signed_in, b"test marker, not a credential").unwrap();
-    let result = h.test_backend("Codex test").unwrap();
-    assert!(result.version_only, "login is not a model/quota test");
-    assert!(result.reply.contains("signed in"));
-    assert!(!serde_json::to_string(&result).unwrap().contains("LOGIN_STATUS_TEST_ONLY"), "raw login-status output never enters the report");
-}
-
-/// A second adapter supplies sign-in results through the same API, respecting its config folder.
-#[cfg(unix)]
-#[test]
-fn local_agent_connection_checks_use_the_adapter_and_its_selected_folder() {
-    use std::os::unix::fs::PermissionsExt;
-    let (h, _d) = hub();
-    let dir = tempfile::tempdir().unwrap();
-    let program = dir.path().join("agent");
-    std::fs::write(
-        &program,
-        r#"#!/bin/sh
-if [ "$1" = --version ]; then echo agent-test; exit 0; fi
-if [ "$1" = auth ] && [ "$2" = status ] && [ "$3" = --json ]; then
- cat "$CLAUDE_CONFIG_DIR/status.json"; exit 0
-fi
-exit 99
-"#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let config =
-        BackendConfig { name: "Other agent".into(), kind: BackendKind::AgentCli, model: "claude-code".into(), base_url: None, ssh_host: None, enabled: true };
-    let options = BackendOptions { command: Some(program.display().to_string()), config_dir: Some(dir.path().display().to_string()), ..Default::default() };
-    h.add_backend_with(BackendEntry { config, options }, None).unwrap();
-    let status = dir.path().join("status.json");
-    std::fs::write(&status, r#"{"loggedIn":false}"#).unwrap();
-    let error = h.test_backend("Other agent").unwrap_err();
-    assert_eq!(error.message, "Other agent is installed but is not signed in.");
-    assert!(error.remediation.is_some());
-    std::fs::write(&status, r#"{"loggedIn":true,"private":"LOGIN_STATUS_TEST_ONLY"}"#).unwrap();
-    let result = h.test_backend("Other agent").unwrap();
-    assert!(result.version_only && result.reply.contains("signed in"));
-    assert!(!serde_json::to_string(&result).unwrap().contains("LOGIN_STATUS_TEST_ONLY"));
-    for unknown in ["not json", "{}"] {
-        std::fs::write(&status, unknown).unwrap();
-        assert_eq!(h.test_backend("Other agent").unwrap().reply, "agent-test", "unknown sign-in leaves the version reply unchanged");
-    }
 }
 
 /// #721: a saved path an update removed. A test that passes through the usual program says so, and
@@ -472,12 +129,12 @@ fn a_saved_program_that_is_gone_is_named_by_test_and_doctor() {
     let dir = tempfile::tempdir().unwrap();
     let gone = dir.path().join("old-build").join("agent").display().to_string();
     let backend = |name: &str, model: &str| BackendEntry {
-        config: BackendConfig { name: name.into(), kind: BackendKind::AgentCli, model: model.into(), base_url: None, ssh_host: None, enabled: true },
+        config: BackendConfig { name: name.into(), kind: BackendKind::AgentCli, model: model.into(), base_url: None, enabled: true },
         options: BackendOptions { command: Some(gone.clone()), ..Default::default() },
     };
     // cargo stands in for the agent's usual program: it's there wherever these tests run.
-    h.add_backend_with(backend("Usual", "cargo"), None).unwrap();
-    h.add_backend_with(backend("Nowhere", "no-such-agent-program"), None).unwrap();
+    h.add_backend_with(backend("Usual", "cargo")).unwrap();
+    h.add_backend_with(backend("Nowhere", "no-such-agent-program")).unwrap();
 
     let r = h.test_backend("Usual").unwrap();
     assert_eq!((r.program.as_deref(), r.saved_program_replaced.as_deref()), (Some("cargo"), Some(gone.as_str())));
@@ -493,10 +150,10 @@ fn a_saved_program_that_is_gone_is_named_by_test_and_doctor() {
     std::fs::write(&there, "").unwrap();
     let mut kept = backend("Kept", "cargo");
     kept.options.command = Some(there.display().to_string());
-    h.add_backend_with(kept, None).unwrap();
+    h.add_backend_with(kept).unwrap();
     let mut usual = backend("Unsaved", "cargo");
     usual.options.command = None;
-    h.add_backend_with(usual, None).unwrap();
+    h.add_backend_with(usual).unwrap();
     let replaced = h.replaced_programs();
     assert_eq!(replaced.get("Usual").map(String::as_str), Some("cargo"));
     assert!(!replaced.contains_key("Nowhere") && !replaced.contains_key("Kept") && !replaced.contains_key("Unsaved"), "{replaced:?}");
@@ -507,7 +164,7 @@ fn a_saved_program_that_is_gone_is_named_by_test_and_doctor() {
 fn every_agent_with_its_own_adapter_is_offered() {
     let adapters = cli_agents::adapters::AgentAdapters::built_in();
     let own: Vec<&str> = cli_agents::KNOWN.iter().map(|(id, _, _)| *id).filter(|id| adapters.for_agent(id).ids().contains(id)).collect();
-    assert!(own.contains(&"maki"), "{own:?}");
+    assert!(own.contains(&"opencode"), "{own:?}");
     for id in own {
         assert!(BackendKind::AgentCli.suggested_models().contains(&id), "{id} isn't offered");
     }
@@ -517,16 +174,12 @@ fn every_agent_with_its_own_adapter_is_offered() {
 #[test]
 fn a_local_server_is_reachable_only_when_it_lists_models() {
     let (h, _d) = hub();
-    add(&h, "Web page", BackendKind::OpenaiCompatible, &serve("404 Not Found", "404 page not found"), None);
-    add(&h, "Real", BackendKind::OpenaiCompatible, &serve("200 OK", r#"{"data":[{"id":"qwen3-8b"}]}"#), None);
+    add(&h, "Web page", BackendKind::OpenaiCompatible, &serve("404 Not Found", "404 page not found"));
+    add(&h, "Real", BackendKind::OpenaiCompatible, &serve("200 OK", r#"{"data":[{"id":"qwen3-8b"}]}"#));
     let reach = h.check_reachability();
     let of = |n: &str| reach.iter().find(|(name, _)| name == n).map(|(_, r)| r.clone()).unwrap();
     assert!(of("Web page").is_err_and(|e| e.contains("404 page not found")), "{reach:?}");
     assert!(of("Real").is_ok(), "{reach:?}");
-}
-
-fn sse(events: &[Value]) -> String {
-    events.iter().map(|e| format!("event: {}\r\ndata: {}\r\n\r\n", e["type"].as_str().unwrap_or("message"), e)).collect()
 }
 
 fn chat_sse(chunks: &[Value]) -> String {
@@ -538,16 +191,7 @@ fn chat_sse(chunks: &[Value]) -> String {
 fn hub() -> (AiHub, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
-    let h = AiHub::with_stores(engine, dir.path().join("config.toml"), KeyStore::file_only(dir.path().join("ai-keys.toml")));
-    (h, dir)
-}
-
-/// A hub whose key store never reads the environment, so a test that expects no key is
-/// deterministic even when the machine has the provider's variable set.
-fn hub_without_env() -> (AiHub, tempfile::TempDir) {
-    let dir = tempfile::tempdir().unwrap();
-    let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
-    let h = AiHub::with_stores(engine, dir.path().join("config.toml"), KeyStore::file_only_without_env(dir.path().join("ai-keys.toml")));
+    let h = AiHub::with_stores(engine, dir.path().join("config.toml"));
     (h, dir)
 }
 
@@ -556,14 +200,8 @@ fn hub_without_env() -> (AiHub, tempfile::TempDir) {
 fn disabled_backends_are_refused_when_chat_starts() {
     let (h, _dir) = hub();
     for kind in [BackendKind::OpenaiCompatible, BackendKind::AgentCli] {
-        // A malformed tunnel port fails before opening SSH if API setup is reached.
-        let (base_url, ssh_host) =
-            if kind == BackendKind::OpenaiCompatible { ("http://127.0.0.1:not-a-port/v1", Some("unused".into())) } else { ("http://127.0.0.1:0/v1", None) };
-        h.add_backend(
-            BackendConfig { name: "Off".into(), kind, model: "no-such-agent".into(), base_url: Some(base_url.into()), ssh_host, enabled: false },
-            None,
-        )
-        .unwrap();
+        let base_url = if kind == BackendKind::OpenaiCompatible { "http://127.0.0.1:not-a-port/v1" } else { "http://127.0.0.1:0/v1" };
+        h.add_backend(BackendConfig { name: "Off".into(), kind, model: "no-such-agent".into(), base_url: Some(base_url.into()), enabled: false }).unwrap();
         let error = h.start(Some("Off"), false).err().expect("chat must refuse a disabled backend");
         assert_eq!(error.code, ErrorCode::BadSettings);
         assert!(error.message.contains("Off") && error.message.contains("turned off"), "{error:?}");
@@ -575,17 +213,13 @@ fn disabled_backends_are_refused_when_chat_starts() {
 #[test]
 fn an_api_transcript_is_resumed_only_in_its_mode() {
     let (h, dir) = hub();
-    h.add_backend(
-        BackendConfig {
-            name: "Local".into(),
-            kind: BackendKind::OpenaiCompatible,
-            model: "test-model".into(),
-            base_url: Some("http://127.0.0.1:0/v1".into()),
-            ssh_host: None,
-            enabled: true,
-        },
-        None,
-    )
+    h.add_backend(BackendConfig {
+        name: "Local".into(),
+        kind: BackendKind::OpenaiCompatible,
+        model: "test-model".into(),
+        base_url: Some("http://127.0.0.1:0/v1".into()),
+        enabled: true,
+    })
     .unwrap();
     let entry = h.entry("Local").unwrap();
     let path = dir.path().join("transcript.json");
@@ -602,17 +236,13 @@ fn an_api_transcript_is_resumed_only_in_its_mode() {
 fn disabled_backends_are_refused_on_either_side_of_compare() {
     let (h, _dir) = hub();
     for (name, enabled) in [("Off", false), ("On", true), ("Other", true)] {
-        h.add_backend(
-            BackendConfig {
-                name: name.into(),
-                kind: BackendKind::OpenaiCompatible,
-                model: "test-model".into(),
-                base_url: Some("http://127.0.0.1:0/v1".into()),
-                ssh_host: None,
-                enabled,
-            },
-            None,
-        )
+        h.add_backend(BackendConfig {
+            name: name.into(),
+            kind: BackendKind::OpenaiCompatible,
+            model: "test-model".into(),
+            base_url: Some("http://127.0.0.1:0/v1".into()),
+            enabled,
+        })
         .unwrap();
     }
     for (left, right) in [("Off", "On"), ("On", "Off")] {
@@ -636,7 +266,7 @@ fn opencode_selection_is_validated_saved_and_run_natively_with_our_mcp_server() 
     let program = dir.path().join("agent");
     let catalogue = dir.path().join("models.json");
     let seen = dir.path().join("arguments.txt");
-    let quote = |p: &std::path::Path| ssh::shell_quote(&p.display().to_string());
+    let quote = |p: &std::path::Path| format!("'{}'", p.display().to_string().replace('\'', r"'\''"));
     let script = format!(
         "#!/bin/sh\ncase \"$1\" in\napi) cat {};;\nrun) if [ \"$2\" = '--help' ]; then printf '%s\\n' '--format --standalone'; exit 0; fi; printf '%s\\n' \"$@\" > {}; cat \"$OPENCODE_CONFIG\" >> {}; printf 'done';;\n*) exit 8;;\nesac\n",
         quote(&catalogue),
@@ -647,11 +277,11 @@ fn opencode_selection_is_validated_saved_and_run_natively_with_our_mcp_server() 
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
     let model = json!({"id":"alias","providerID":"test","name":"Test","enabled":true,"type":"chat","variants":[{"id":"high"},{"id":"max"}]});
     std::fs::write(&catalogue, json!({"data":[model]}).to_string()).unwrap();
-    let cfg = BackendConfig { name: "OpenCode".into(), kind: BackendKind::AgentCli, model: "opencode".into(), base_url: None, ssh_host: None, enabled: true };
-    h.add_backend_with(
-        BackendEntry { config: cfg, options: BackendOptions { command: Some(program.display().to_string()), acp: Some(true), ..Default::default() } },
-        None,
-    )
+    let cfg = BackendConfig { name: "OpenCode".into(), kind: BackendKind::AgentCli, model: "opencode".into(), base_url: None, enabled: true };
+    h.add_backend_with(BackendEntry {
+        config: cfg,
+        options: BackendOptions { command: Some(program.display().to_string()), acp: Some(true), ..Default::default() },
+    })
     .unwrap();
     assert_eq!(h.model_choices("OpenCode").unwrap(), ["test/alias"]);
     assert!(h.set_agent_model("OpenCode", Some("test/alias"), Some(Effort::Max)).unwrap());
@@ -692,9 +322,8 @@ fn opencode_selection_is_validated_saved_and_run_natively_with_our_mcp_server() 
 fn model_context_distinguishes_a_busy_session_from_no_project() {
     use craft_anything_engine::project::{Project, Purpose};
     let (h, dir) = hub();
-    let backend =
-        BackendConfig { name: "OpenCode".into(), kind: BackendKind::AgentCli, model: "opencode".into(), base_url: None, ssh_host: None, enabled: true };
-    h.add_backend(backend.clone(), None).unwrap();
+    let backend = BackendConfig { name: "OpenCode".into(), kind: BackendKind::AgentCli, model: "opencode".into(), base_url: None, enabled: true };
+    h.add_backend(backend.clone()).unwrap();
     assert_eq!(h.model_context("OpenCode").unwrap().directory, None);
     let root = dir.path().join("test.cany");
     {
@@ -715,61 +344,65 @@ fn a_failed_save_changes_nothing() {
     // The settings "file" can't be written: its folder is a file.
     std::fs::write(dir.path().join("blocked"), "").unwrap();
     let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
-    let h = AiHub::with_stores(engine, dir.path().join("blocked").join("config.toml"), KeyStore::file_only(dir.path().join("ai-keys.toml")));
-    let cfg = BackendConfig { name: "Kimi".into(), kind: BackendKind::Openrouter, model: "m".into(), base_url: None, ssh_host: None, enabled: true };
-    assert!(h.add_backend(cfg, None).is_err());
+    let h = AiHub::with_stores(engine, dir.path().join("blocked").join("config.toml"));
+    let cfg = BackendConfig {
+        name: "Kimi".into(),
+        kind: BackendKind::OpenaiCompatible,
+        model: "m".into(),
+        base_url: Some("http://127.0.0.1:9/v1".into()),
+        enabled: true,
+    };
+    assert!(h.add_backend(cfg).is_err());
     assert!(h.backends().is_empty(), "the app shows only what was saved");
 }
 
-/// #261: one bad price made the whole [ai] section read as empty, and adding a backend saved
-/// that over the backends, roles and prices.
+/// #261: one unreadable entry made the whole [ai] section read as empty, and adding a backend
+/// saved that over the backends and roles.
 #[test]
 fn ai_settings_that_cant_be_read_are_never_saved_over() {
     let (h, d) = hub();
-    add(&h, "Claude Code", BackendKind::AgentCli, "http://127.0.0.1:9", None);
-    add(&h, "Kimi K3.1 Pro (OpenRouter)", BackendKind::Openrouter, "http://127.0.0.1:9", None);
-    h.set_role(Role::Builder, Some("Kimi K3.1 Pro (OpenRouter)")).unwrap();
+    add(&h, "OpenCode", BackendKind::AgentCli, "http://127.0.0.1:9");
+    add(&h, "Kimi K3.1 Pro", BackendKind::OpenaiCompatible, "http://127.0.0.1:9/v1");
+    h.set_role(Role::Builder, Some("Kimi K3.1 Pro")).unwrap();
     let file = d.path().join("config.toml");
     let mut bad = h.engine.session().settings.clone();
-    let price: toml::Table = toml::from_str(
-        "[m]
-input_per_mtok = 1.0
-",
-    )
-    .unwrap();
-    bad.ai.insert("prices".into(), toml::Value::Table(price));
+    bad.ai.insert("backends".into(), toml::Value::String("not a table".into()));
     bad.save_to(&file).unwrap();
     h.engine.session().settings = bad;
     let before = std::fs::read(&file).unwrap();
-    let cfg = BackendConfig { name: "Other".into(), kind: BackendKind::Openrouter, model: "m".into(), base_url: None, ssh_host: None, enabled: true };
-    let e = h.add_backend(cfg, Some("sk-test".into())).unwrap_err();
+    let cfg = BackendConfig {
+        name: "Other".into(),
+        kind: BackendKind::OpenaiCompatible,
+        model: "m".into(),
+        base_url: Some(serve("200 OK", r#"{"data":[{"id":"m"}]}"#)),
+        enabled: true,
+    };
+    let e = h.add_backend(cfg).unwrap_err();
     assert_eq!(e.code, ErrorCode::BadSettings, "{e:?}");
     assert!(h.set_role(Role::Builder, None).is_err());
-    assert!(h.set_enabled("Claude Code", false).is_err());
-    assert!(h.remove_backend("Claude Code").is_err());
-    let options = crate::model_options::SetModelOptions { backend: "Claude Code".into(), expected_cli_model: None, context: None };
-    assert_eq!(h.set_model_options(&options).unwrap_err().code, ErrorCode::BadSettings);
+    assert!(h.set_enabled("OpenCode", false).is_err());
+    assert!(h.remove_backend("OpenCode").is_err());
+    assert!(h.set_model("OpenCode", "m").is_err());
     assert_eq!(std::fs::read(&file).unwrap(), before, "the settings file was changed");
-    assert!(h.keys.get("Other").is_none(), "a refused add stored its key");
 }
 
 #[test]
 fn the_person_chooses_who_builds() {
     let (h, _d) = hub();
-    add(&h, "Claude Code", BackendKind::AgentCli, "http://127.0.0.1:9", None);
-    add(&h, "Kimi K3.1 Pro (OpenRouter)", BackendKind::Openrouter, "http://127.0.0.1:9", Some("sk-test"));
+    add(&h, "OpenCode", BackendKind::AgentCli, "http://127.0.0.1:9");
+    add(&h, "Kimi K3.1 Pro", BackendKind::OpenaiCompatible, "http://127.0.0.1:9/v1");
     assert_eq!(h.chosen(Role::Builder), None, "automatic until chosen");
     assert!(h.set_role(Role::Builder, Some("Nobody")).is_err(), "only a configured backend");
-    h.set_role(Role::Builder, Some("Kimi K3.1 Pro (OpenRouter)")).unwrap();
-    assert_eq!(h.chosen(Role::Builder).as_deref(), Some("Kimi K3.1 Pro (OpenRouter)"));
+    h.set_role(Role::Builder, Some("Kimi K3.1 Pro")).unwrap();
+    assert_eq!(h.chosen(Role::Builder).as_deref(), Some("Kimi K3.1 Pro"));
     // The extractor is chosen the same way, and has no default.
     assert_eq!(h.chosen(Role::Extractor), None);
-    h.set_role(Role::Extractor, Some("Kimi K3.1 Pro (OpenRouter)")).unwrap();
-    assert_eq!(h.chosen(Role::Extractor).as_deref(), Some("Kimi K3.1 Pro (OpenRouter)"));
+    h.set_role(Role::Extractor, Some("Kimi K3.1 Pro")).unwrap();
+    assert_eq!(h.chosen(Role::Extractor).as_deref(), Some("Kimi K3.1 Pro"));
     // A removed backend can't stay the builder.
-    h.remove_backend("Kimi K3.1 Pro (OpenRouter)").unwrap();
+    h.remove_backend("Kimi K3.1 Pro").unwrap();
     assert_eq!((h.chosen(Role::Builder), h.chosen(Role::Extractor)), (None, None));
-    h.set_role(Role::Builder, Some("Claude Code")).unwrap();
+    h.set_role(Role::Builder, Some("OpenCode")).unwrap();
     h.set_role(Role::Builder, None).unwrap();
     assert_eq!(h.chosen(Role::Builder), None, "back to automatic");
 }
@@ -778,7 +411,7 @@ fn the_person_chooses_who_builds() {
 #[test]
 fn an_agent_apps_program_is_set_and_cleared() {
     let (h, _d) = hub();
-    add(&h, "OpenCode", BackendKind::AgentCli, "http://127.0.0.1:9", None);
+    add(&h, "OpenCode", BackendKind::AgentCli, "http://127.0.0.1:9");
     let program = |h: &AiHub| h.options().get("OpenCode").and_then(|o| o.command.clone());
     assert_eq!(program(&h), None);
     assert!(h.set_command("OpenCode", Some("  /opt/oc/bin/opencode ")).unwrap());
@@ -793,7 +426,7 @@ fn an_agent_apps_program_is_set_and_cleared() {
 #[test]
 fn an_app_bundle_is_refused_as_an_agents_program() {
     let (h, d) = hub();
-    add(&h, "OpenCode", BackendKind::AgentCli, "http://127.0.0.1:9", None);
+    add(&h, "OpenCode", BackendKind::AgentCli, "http://127.0.0.1:9");
     let program = |h: &AiHub| h.options().get("OpenCode").and_then(|o| o.command.clone());
     let bundle = d.path().join("Antigravity.app");
     std::fs::create_dir_all(bundle.join("Contents")).unwrap();
@@ -809,12 +442,11 @@ fn an_app_bundle_is_refused_as_an_agents_program() {
     assert_eq!(program(&h).as_deref(), Some("agy"));
 }
 
-/// Two stand-in agents (one on, one off) that write a marker if run, plus an enabled API backend
-/// with no key: constructing that one would fail with "no API key" without doing any I/O.
+/// Two stand-in agents, one on and one off, that write a marker if run.
 #[cfg(unix)]
-fn off_on_and_no_key_backends() -> (AiHub, tempfile::TempDir, std::path::PathBuf) {
+fn off_and_on_agents() -> (AiHub, tempfile::TempDir, std::path::PathBuf) {
     use std::os::unix::fs::PermissionsExt;
-    let (h, dir) = hub_without_env();
+    let (h, dir) = hub();
     let marker = dir.path().join("ran.txt");
     let program = |name: &str| {
         let p = dir.path().join(name);
@@ -823,20 +455,11 @@ fn off_on_and_no_key_backends() -> (AiHub, tempfile::TempDir, std::path::PathBuf
         p
     };
     let agent = |name: &str, enabled: bool| BackendEntry {
-        config: BackendConfig { name: name.into(), kind: BackendKind::AgentCli, model: "claude".into(), base_url: None, ssh_host: None, enabled },
+        config: BackendConfig { name: name.into(), kind: BackendKind::AgentCli, model: "opencode".into(), base_url: None, enabled },
         options: BackendOptions { command: Some(program(name).display().to_string()), ..Default::default() },
     };
-    h.add_backend_with(agent("Off", false), None).unwrap();
-    h.add_backend_with(agent("On", true), None).unwrap();
-    let no_key = BackendConfig {
-        name: "NoKey".into(),
-        kind: BackendKind::Openrouter,
-        model: "test-model".into(),
-        base_url: Some("http://127.0.0.1:9".into()),
-        ssh_host: None,
-        enabled: true,
-    };
-    h.add_backend(no_key, None).unwrap();
+    h.add_backend_with(agent("Off", false)).unwrap();
+    h.add_backend_with(agent("On", true)).unwrap();
     (h, dir, marker)
 }
 
@@ -844,7 +467,7 @@ fn off_on_and_no_key_backends() -> (AiHub, tempfile::TempDir, std::path::PathBuf
 #[cfg(unix)]
 #[test]
 fn a_turned_off_ai_is_not_used_by_a_named_chat() {
-    let (h, _d, marker) = off_on_and_no_key_backends();
+    let (h, _d, marker) = off_and_on_agents();
     let err = h.start(Some("Off"), true).err().expect("the turned-off agent must not start");
     assert_eq!(err.code, ErrorCode::BadSettings, "{err:?}");
     assert!(err.message.contains("turned off"), "{}", err.message);
@@ -856,7 +479,7 @@ fn a_turned_off_ai_is_not_used_by_a_named_chat() {
 #[cfg(unix)]
 #[test]
 fn a_comparison_checks_both_names_before_it_starts_either() {
-    let (h, _d, marker) = off_on_and_no_key_backends();
+    let (h, _d, marker) = off_and_on_agents();
     for (a, b) in [("Off", "On"), ("On", "Off")] {
         let err = h.compare(a, b, true).err().expect("a comparison with a turned-off name must not start");
         assert_eq!(err.code, ErrorCode::BadSettings, "{err:?}");
@@ -865,40 +488,36 @@ fn a_comparison_checks_both_names_before_it_starts_either() {
     }
 }
 
-/// `NoKey` is on but has no key, so constructing it would fail with a key error. The off name
-/// must be reported first, in either order, without building the other conversation.
+/// A comparison naming a turned-off agent is refused in either order before the other side is
+/// built: the message is about the choice, and no agent process is started.
 #[cfg(unix)]
 #[test]
 fn a_comparison_does_not_build_the_other_backend_before_rejecting_the_off_one() {
-    let (h, _d, _marker) = off_on_and_no_key_backends();
-    // The fixture's store ignores OPENROUTER_API_KEY, so this canary is deterministic.
-    let err = h.start(Some("NoKey"), true).err().expect("NoKey is meant to have no key");
-    assert!(err.message.contains("no API key"), "the test store must ignore the environment: {err:?}");
-    for (a, b) in [("NoKey", "Off"), ("Off", "NoKey")] {
+    let (h, _d, marker) = off_and_on_agents();
+    for (a, b) in [("On", "Off"), ("Off", "On")] {
         let err = h.compare(a, b, true).err().expect("a comparison with a turned-off name must not start");
         assert_eq!(err.code, ErrorCode::BadSettings, "{err:?}");
         assert!(err.message.contains("turned off"), "compare built {a} before checking the off name: {err:?}");
-        assert!(!err.message.contains("no API key"), "construction was attempted: {err:?}");
     }
+    assert!(!marker.exists(), "no agent was run");
 }
 
-/// A named backend that is turned off is refused before its key is looked up: the message is
-/// about the choice, not about a key the person may not have.
+/// A named backend that is turned off is refused before anything is asked of it: the message is
+/// about the choice, not about the server.
 #[test]
 fn a_turned_off_api_backend_is_refused_before_its_key() {
-    let (h, _d) = hub_without_env();
+    let (h, _d) = hub();
     let off = BackendConfig {
         name: "Off".into(),
-        kind: BackendKind::Openrouter,
+        kind: BackendKind::OpenaiCompatible,
         model: "test-model".into(),
         base_url: Some("http://127.0.0.1:9".into()),
-        ssh_host: None,
         enabled: false,
     };
-    h.add_backend(off, None).unwrap();
+    h.add_backend(off).unwrap();
     let err = h.start(Some("Off"), true).err().expect("the turned-off API backend must not start");
     assert_eq!(err.code, ErrorCode::BadSettings, "{err:?}");
-    assert!(err.message.contains("turned off"), "the key was looked up first: {err:?}");
+    assert!(err.message.contains("turned off"), "the server was asked first: {err:?}");
 }
 
 /// #423: a saved AI that is switched off isn't set up, so a copy found on the computer is offered
@@ -906,138 +525,43 @@ fn a_turned_off_api_backend_is_refused_before_its_key() {
 #[test]
 fn a_switched_off_agent_is_found_again() {
     let (h, _d) = hub();
-    add(&h, "Claude Code", BackendKind::AgentCli, "http://127.0.0.1:9", None);
+    add(&h, "OpenCode", BackendKind::AgentCli, "http://127.0.0.1:9");
     let saved = h.backends().into_iter().next().unwrap();
-    let found = |name: &str| Detected { suggestion: BackendConfig { name: name.into(), ..saved.clone() }, reason: "Found".into(), needs_key: false };
+    let found = |name: &str| Detected { suggestion: BackendConfig { name: name.into(), ..saved.clone() }, reason: "Found".into() };
     let offered =
-        |h: &AiHub| leave_out_set_up(vec![found("Claude Code"), found("Codex")], &h.backends()).into_iter().map(|d| d.suggestion.name).collect::<Vec<_>>();
-    assert_eq!(offered(&h), ["Codex"], "on: Claude Code is set up, so it isn't offered");
-    h.set_enabled("Claude Code", false).unwrap();
-    assert_eq!(offered(&h), ["Claude Code", "Codex"], "off: it's found again, to be turned on");
-    assert!(!is_on(&h.backends(), "Claude Code") && !is_on(&h.backends(), "Codex"));
+        |h: &AiHub| leave_out_set_up(vec![found("OpenCode"), found("Qwen Code")], &h.backends()).into_iter().map(|d| d.suggestion.name).collect::<Vec<_>>();
+    assert_eq!(offered(&h), ["Qwen Code"], "on: OpenCode is set up, so it isn't offered");
+    h.set_enabled("OpenCode", false).unwrap();
+    assert_eq!(offered(&h), ["OpenCode", "Qwen Code"], "off: it's found again, to be turned on");
+    assert!(!is_on(&h.backends(), "OpenCode") && !is_on(&h.backends(), "Qwen Code"));
 }
 
-/// Claude Code's folder (`CLAUDE_CONFIG_DIR`) is chosen per AI, so two can be two accounts; only
-/// a full path, and only for an agent app that keeps one.
-#[test]
-fn claude_codes_folder_is_set_per_ai() {
-    let (h, _d) = hub();
-    let claude = |name: &str, ssh: Option<&str>| BackendConfig {
-        name: name.into(),
-        kind: BackendKind::AgentCli,
-        model: "claude-code".into(),
-        base_url: None,
-        ssh_host: ssh.map(str::to_string),
-        enabled: true,
-    };
-    h.add_backend(claude("Claude Code", None), None).unwrap();
-    h.add_backend(claude("Claude Code 2", None), None).unwrap();
-    // An SSH host is checked on adding; this test is about config folders, so the check stands in.
-    h.add_backend_with_check(
-        BackendEntry { config: claude("Claude on box", Some("box")), options: BackendOptions::default() },
-        None,
-        &CancelToken::default(),
-        |_, _, _| Ok(()),
-    )
-    .unwrap();
-    h.add_backend(BackendConfig { model: "codex".into(), ..claude("Codex", None) }, None).unwrap();
-    let folder = |h: &AiHub, name: &str| h.options().get(name).and_then(|o| o.config_dir.clone());
-    assert!(h.set_config_dir("Claude Code 2", Some(" ~/.claude-work ")).unwrap());
-    assert_eq!((folder(&h, "Claude Code"), folder(&h, "Claude Code 2").as_deref()), (None, Some("~/.claude-work")));
-    let here = if cfg!(windows) { r"C:\Claude\work" } else { "/Users/someone/Claude work" };
-    assert!(h.set_config_dir("Claude Code", Some(here)).unwrap());
-    assert_eq!(folder(&h, "Claude Code").as_deref(), Some(here));
-    assert!(h.set_config_dir("Claude on box", Some("/home/someone/.claude-b")).unwrap(), "a path on that computer");
-    assert!(h.set_config_dir("Claude Code", Some("claude-work")).unwrap_err().message.contains("isn't a full path"));
-    assert!(h.set_config_dir("Codex", Some("/x")).unwrap_err().message.contains("doesn't keep a folder"));
-    assert!(h.set_config_dir("Codex", None).unwrap(), "clearing is always fine");
-    assert!(!h.set_config_dir("Nobody", Some("/x")).unwrap(), "only a configured backend");
-    assert!(h.set_config_dir("Claude Code 2", Some(" ")).unwrap());
-    assert_eq!(folder(&h, "Claude Code 2"), None, "blank is its usual folder again");
-    assert_eq!(folder(&h, "Claude Code").as_deref(), Some(here), "each AI keeps its own");
-    assert_eq!(crate::folder_var(&claude("x", None)), Some("CLAUDE_CONFIG_DIR"));
-}
-
-/// #123, #127: the model an AI uses is changed; Claude Code is offered Claude's models.
+/// #123, #127: the model an AI uses is changed.
 #[test]
 fn an_ais_model_is_changed() {
     let (h, _d) = hub();
     let url = serve("200 OK", r#"{"object":"list","data":[{"id":"nomic-embed-text"},{"id":"qwen3:8b"}]}"#);
-    h.add_server("Box", &url, Some("nomic-embed-text"), None).unwrap();
+    h.add_server("Box", &url, Some("nomic-embed-text")).unwrap();
     assert_eq!(h.model_choices("Box").unwrap(), ["nomic-embed-text", "qwen3:8b"], "the server's own list");
     assert!(h.set_model("Box", " qwen3:8b ").unwrap());
     assert_eq!(h.backends().into_iter().find(|b| b.name == "Box").unwrap().model, "qwen3:8b");
-    let claude =
-        BackendConfig { name: "Claude Code".into(), kind: BackendKind::AgentCli, model: "claude-code".into(), base_url: None, ssh_host: None, enabled: true };
-    h.add_backend(claude, None).unwrap();
-    assert_eq!(
-        h.model_choices("Claude Code").unwrap(),
-        [crate::anthropic::CLAUDE_CODE_DEFAULT, "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-1"]
-    );
-    assert!(h.set_model("Claude Code", "claude-sonnet-5-5").unwrap());
-    let claude = h.options().get("Claude Code").and_then(|o| o.cli_model.clone());
-    assert_eq!(claude.as_deref(), Some("claude-sonnet-5-5"), "the CLI is asked for it; the agent stays Claude Code");
-    assert_eq!(h.backends().into_iter().find(|b| b.name == "Claude Code").unwrap().model, "claude-code");
-    // A custom model id the catalogue doesn't list, as a person's Claude Code settings may name.
-    assert!(h.set_model("Claude Code", "my-custom-model").unwrap());
-    assert_eq!(h.options().get("Claude Code").and_then(|o| o.cli_model.clone()).as_deref(), Some("my-custom-model"));
-    // "default" clears the choice: no --model is passed, so Claude Code uses its own settings.
-    assert!(h.set_model("Claude Code", crate::anthropic::CLAUDE_CODE_DEFAULT).unwrap());
-    assert_eq!(h.options().get("Claude Code").and_then(|o| o.cli_model.clone()), None);
-    assert!(!h.set_model("Nobody", "m").unwrap());
-    assert!(h.set_model("Box", " ").is_err());
-    // #2109: Codex takes a model the same way, and its default clears it, so no -m is passed.
-    let codex = BackendConfig { name: "Codex".into(), kind: BackendKind::AgentCli, model: "codex".into(), base_url: None, ssh_host: None, enabled: true };
-    h.add_backend(codex, None).unwrap();
-    assert!(h.set_model("Codex", "first").unwrap());
-    assert_eq!(h.options().get("Codex").and_then(|o| o.cli_model.clone()).as_deref(), Some("first"));
-    assert!(h.set_model("Codex", crate::anthropic::CLAUDE_CODE_DEFAULT).unwrap());
-    assert_eq!(h.options().get("Codex").and_then(|o| o.cli_model.clone()), None);
-
-    // The Claude Code adapter is also registered as `claude`; the default must clear for that id
-    // too, or a run would pass `--model default` (#470 review).
-    let alias = BackendConfig { name: "Claude".into(), kind: BackendKind::AgentCli, model: "claude".into(), base_url: None, ssh_host: None, enabled: true };
-    h.add_backend(alias, None).unwrap();
-    assert!(h.set_model("Claude", "my-custom-model").unwrap());
-    assert_eq!(h.options().get("Claude").and_then(|o| o.cli_model.as_deref()), Some("my-custom-model"));
-    assert!(h.set_model("Claude", crate::anthropic::CLAUDE_CODE_DEFAULT).unwrap());
-    assert_eq!(h.options().get("Claude").and_then(|o| o.cli_model.clone()), None);
+    // An agent app's model is its own choice, validated against what its CLI lists; the picker
+    // and the run are covered in opencode_selection_is_validated_saved_and_run_natively_with_our_mcp_server.
+    let agent = BackendConfig { name: "OpenCode".into(), kind: BackendKind::AgentCli, model: "opencode".into(), base_url: None, enabled: true };
+    h.add_backend(agent).unwrap();
+    assert!(h.set_model("OpenCode", "a-model-its-cli-doesnt-list").is_err(), "an agent app's model is checked against its own list");
 }
 
-/// Every Claude effort level can be chosen for the Claude API and Claude Code, and only for them.
-#[test]
-fn a_claude_ais_effort_is_changed() {
-    let (h, _d) = hub();
-    let b = |name: &str, kind, model: &str| BackendConfig { name: name.into(), kind, model: model.into(), base_url: None, ssh_host: None, enabled: true };
-    h.add_backend(b("Claude Code", BackendKind::AgentCli, "claude-code"), None).unwrap();
-    h.add_backend(b("Codex", BackendKind::AgentCli, "codex"), None).unwrap();
-    let effort = |h: &AiHub, name: &str| {
-        let config = h.backends().into_iter().find(|b| b.name == name).unwrap();
-        crate::effort_in_use(&config, h.options().get(name))
-    };
-    assert_eq!(effort(&h, "Claude Code"), Some(Effort::High), "high until it's chosen");
-    for level in Effort::ALL {
-        assert!(h.set_effort("Claude Code", Some(level)).unwrap());
-        assert_eq!(effort(&h, "Claude Code"), Some(level));
-    }
-    assert!(h.set_effort("Claude Code", None).unwrap());
-    assert_eq!(effort(&h, "Claude Code"), Some(Effort::High), "back to the usual level");
-    assert_eq!(effort(&h, "Codex"), None, "an agent that doesn't take Claude's levels");
-    assert!(h.set_effort("Codex", Some(Effort::Max)).is_err());
-    assert!(!h.set_effort("Nobody", Some(Effort::Low)).unwrap());
-}
-
-/// #1813: an OpenAI-style API is sent a reasoning level only once the person chooses one, and
-/// only one of OpenAI's levels; OpenRouter gets it in its own field.
+/// #1813: a model server is sent a reasoning level only once the person chooses one.
 #[test]
 fn an_openai_style_ais_effort_is_sent_only_once_chosen() {
     use crate::model::{Msg, Stop, TurnRequest};
     let reply = || (200, "text/event-stream", chat_sse(&[json!({"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]})]));
-    for (kind, field) in [(BackendKind::OpenaiCompatible, "/reasoning_effort"), (BackendKind::Openrouter, "/reasoning/effort")] {
+    {
         let (h, _d) = hub();
         let (url, seen) = mock(vec![reply(), reply()]);
-        let config = BackendConfig { name: "Box".into(), kind, model: "m".into(), base_url: Some(url), ssh_host: None, enabled: true };
-        h.add_backend(config, Some("k".into())).unwrap();
+        let config = BackendConfig { name: "Box".into(), kind: BackendKind::OpenaiCompatible, model: "m".into(), base_url: Some(url), enabled: true };
+        h.add_backend(config).unwrap();
         let ask = |h: &AiHub| {
             let mut slot = h.build_model(&h.entry("Box").unwrap()).unwrap();
             let messages = [Msg::user_text("hi")];
@@ -1053,180 +577,10 @@ fn an_openai_style_ais_effort_is_sent_only_once_chosen() {
         ask(&h);
         let seen = seen.lock().unwrap();
         assert!(seen[0].body.get("reasoning_effort").is_none() && seen[0].body.get("reasoning").is_none(), "{}", seen[0].body);
-        assert_eq!(seen[1].body.pointer(field), Some(&json!("minimal")), "{}", seen[1].body);
+        assert_eq!(seen[1].body.pointer("/reasoning_effort"), Some(&json!("minimal")), "{}", seen[1].body);
         drop(seen);
         assert!(h.set_effort("Box", None).unwrap());
         assert_eq!(effort(&h), None);
-    }
-    // Gemini is offered only the levels every Gemini model takes.
-    let gemini = BackendConfig { name: "G".into(), kind: BackendKind::Gemini, model: "gemini-2.5-pro".into(), base_url: None, ssh_host: None, enabled: true };
-    assert_eq!(crate::effort_levels(&gemini), [Effort::Minimal, Effort::Low, Effort::Medium, Effort::High]);
-}
-
-#[test]
-fn copilot_uses_shared_selection_and_rejects_failed_discovery_without_saving() {
-    let (hub, _directory) = hub();
-    let config =
-        BackendConfig { name: "GitHub Copilot".into(), kind: BackendKind::AgentCli, model: "copilot".into(), base_url: None, ssh_host: None, enabled: true };
-    assert!(!config.kind.needs_key());
-    assert_eq!(model_in_use(&config, None).as_deref(), Some("GitHub Copilot default"));
-    hub.add_backend_with(
-        BackendEntry {
-            config,
-            options: BackendOptions {
-                cli_model: Some("chosen-copilot-model".into()),
-                command: Some("craft-anything-no-such-test-agent".into()),
-                ..Default::default()
-            },
-        },
-        None,
-    )
-    .unwrap();
-    assert!(hub.set_model("GitHub Copilot", "unavailable-model").is_err());
-    let backend = hub.backends().into_iter().find(|backend| backend.name == "GitHub Copilot").unwrap();
-    let options = hub.options();
-    assert_eq!(backend.model, "copilot");
-    assert_eq!(model_in_use(&backend, options.get(&backend.name)).as_deref(), Some("chosen-copilot-model"));
-}
-
-#[test]
-fn copilot_context_is_saved_without_changing_shared_thinking() {
-    use crate::config::CliContext;
-    let (hub, _directory) = hub();
-    let config = BackendConfig { name: "Copilot".into(), kind: BackendKind::AgentCli, model: "copilot".into(), base_url: None, ssh_host: None, enabled: true };
-    hub.add_backend_with(
-        BackendEntry {
-            config: config.clone(),
-            options: BackendOptions { cli_model: Some("test-model".into()), cli_thinking: Some(Effort::Max), ..Default::default() },
-        },
-        None,
-    )
-    .unwrap();
-    let params =
-        crate::model_options::SetModelOptions { backend: "Copilot".into(), expected_cli_model: Some("test-model".into()), context: Some(CliContext::Long) };
-    hub.set_model_options(&params).unwrap();
-    assert_eq!(hub.options()["Copilot"].cli_context, Some(CliContext::Long));
-    assert_eq!(hub.options()["Copilot"].cli_thinking, Some(Effort::Max));
-    hub.add_backend_with(BackendEntry { config, options: BackendOptions { cli_model: Some("another-model".into()), ..Default::default() } }, None).unwrap();
-    assert_eq!(hub.options()["Copilot"].cli_context, None);
-    assert_eq!(hub.options()["Copilot"].cli_reasoning_effort, None);
-    assert!(hub.set_model_options(&params).is_err());
-}
-
-/// Exercise the installed CLI, not just our argument builder: the loopback model must see
-/// exactly the allowed tools in every access mode, including genuinely tool-free questions.
-/// Kept opt-in because it needs external programs, never because it needs a real account.
-#[test]
-#[ignore = "requires Copilot CLI and Node.js; uses an isolated CLI home and a loopback model, never a real account"]
-fn copilot_cli_enforces_mcp_only_and_empty_tool_filters() {
-    use crate::cli_agents::{Access, AcpConversation, AgentAdapter, ArgsCx, McpCommand};
-    use craft_anything_platform::Process;
-
-    /// Only the child's environment changes: no saved CLI credentials, inherited provider key
-    /// or token helper may reach the fixture. The production adapter still supplies its policy.
-    struct OfflineCopilot {
-        url: String,
-        home: PathBuf,
-    }
-
-    impl AgentAdapter for OfflineCopilot {
-        fn ids(&self) -> &'static [&'static str] {
-            &["copilot"]
-        }
-
-        fn args(&self, _context: &ArgsCx) -> Vec<String> {
-            Vec::new()
-        }
-
-        fn process(&self, program: &str) -> Process {
-            crate::cli_agents::adapters::Copilot
-                .process(program)
-                .env("HOME", &self.home)
-                .env("COPILOT_HOME", &self.home)
-                .env("COPILOT_OFFLINE", "true")
-                .env("COPILOT_PROVIDER_BASE_URL", &self.url)
-                .env("COPILOT_PROVIDER_TYPE", "openai")
-                .env("COPILOT_MODEL", "craft-test")
-                .env_remove("COPILOT_PROVIDER_API_KEY")
-                .env_remove("COPILOT_PROVIDER_API_KEY_COMMAND")
-                .env_remove("COPILOT_PROVIDERS_CONFIG")
-                .env_remove("COPILOT_GITHUB_TOKEN")
-                .env_remove("GH_TOKEN")
-                .env_remove("GITHUB_TOKEN")
-        }
-    }
-
-    for (access, mut expected) in [
-        (Access::Analyse, vec!["craft-anything-core_target_triage"]),
-        (Access::Build, vec!["craft-anything-core_target_triage"]),
-        (Access::CleanRoomBuild, vec!["craft-anything-core_target_triage"]),
-        (Access::Question, vec!["view", "grep", "glob"]),
-        (Access::CleanRoomQuestion, Vec::new()),
-    ] {
-        let directory = tempfile::tempdir().unwrap();
-        let script = directory.path().join("mcp.cjs");
-        // Offer one registered tool and one that must be filtered out. Record requests so a
-        // question that accidentally starts the server is caught even if it calls no tool.
-        std::fs::write(
-            &script,
-            r#"const readline = require('node:readline');
-const input = readline.createInterface({input: process.stdin});
-input.on('line', line => {
-    const request = JSON.parse(line);
-    require('node:fs').appendFileSync(__dirname + '/mcp-requests.log', request.method + '\n');
-    if (request.id === undefined) return;
-    let result = {};
-    if (request.method === 'initialize') {
-        result = {protocolVersion: '2024-11-05', capabilities: {tools: {}}, serverInfo: {name: 'craft-test', version: '1'}};
-    } else if (request.method === 'tools/list') {
-        result = {tools: ['core_target_triage', 'unexpected_fixture_tool'].map(name => ({name, description: name, inputSchema: {type: 'object', properties: {}}}))};
-    }
-    process.stdout.write(JSON.stringify({jsonrpc: '2.0', id: request.id, result}) + '\n');
-});
-"#,
-        )
-        .unwrap();
-        let body = chat_sse(&[
-            json!({"id":"test", "choices":[{"index":0,"delta":{"role":"assistant","content":"done"},"finish_reason":null}]}),
-            json!({"id":"test", "choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
-        ]);
-        let (url, seen) = mock(vec![(200, "text/event-stream", body)]);
-        let program = std::env::var("CRAFT_TEST_COPILOT").unwrap_or_else(|_| "copilot".into());
-        let mut args = crate::cli_agents::adapters::Copilot.acp_options(&BackendOptions::default(), access);
-        args.extend(["--acp".into(), "--stdio".into()]);
-        let mcp = McpCommand { command: "node".into(), args: vec![script.display().to_string()], notes: None };
-        let question = matches!(access, Access::Question | Access::CleanRoomQuestion);
-        if !question {
-            args.extend(crate::cli_agents::adapters::Copilot.acp_mcp_options(&mcp));
-        }
-        let mut conversation = AcpConversation::new("Copilot test", "copilot", program, args, directory.path().into(), mcp, None)
-            .with_adapter(Arc::new(OfflineCopilot { url, home: directory.path().into() }))
-            .with_question(question);
-        conversation.send("Reply with done. Do not call any tools.");
-        let started = Instant::now();
-        let mut output = Vec::new();
-        while started.elapsed() < Duration::from_secs(30) && !output.iter().any(|event| matches!(event, AgentEvent::TurnDone { .. })) {
-            output.extend(conversation.poll());
-            std::thread::park_timeout(Duration::from_millis(10));
-        }
-        assert!(output.iter().any(|event| matches!(event, AgentEvent::TurnDone { .. })), "{output:?}");
-        assert!(!output.iter().any(|event| matches!(event, AgentEvent::Error { .. })), "{output:?}");
-        let requests = seen.lock().unwrap();
-        assert_eq!(requests.len(), 1, "{requests:?}");
-        // Assert what reached the model, not what the CLI accepted on its command line:
-        // startup can succeed while a tool is missing or an empty filter restores native tools.
-        let mut tools: Vec<&str> = requests[0]
-            .body
-            .get("tools")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|tool| tool.pointer("/function/name").and_then(Value::as_str))
-            .collect();
-        tools.sort();
-        expected.sort();
-        assert_eq!(tools, expected, "{access:?}");
-        assert_eq!(directory.path().join("mcp-requests.log").exists(), !question);
     }
 }
 
@@ -1264,21 +618,21 @@ fn a_server_added_without_a_model_gets_the_one_it_has_loaded() {
         ("/v1/models", CATALOGUE),
         ("/api/ps", r#"{"models":[{"name":"embed","model":"nomic-embed-text"},{"name":"qwen3.8-mtp-uncensored:27b","model":"qwen3.8-mtp-uncensored:27b"}]}"#),
     ]);
-    assert_eq!(h.add_server("Npu", &flm, None, None).unwrap(), "qwen3.8-mtp-uncensored:27b", "the loaded chat model, not an embedding one");
-    assert_eq!(h.add_server("Named", &flm, Some("gemma3:1b"), None).unwrap(), "gemma3:1b", "a named model still wins");
+    assert_eq!(h.add_server("Npu", &flm, None).unwrap(), "qwen3.8-mtp-uncensored:27b", "the loaded chat model, not an embedding one");
+    assert_eq!(h.add_server("Named", &flm, Some("gemma3:1b")).unwrap(), "gemma3:1b", "a named model still wins");
     let idle = serve_routes(&[("/v1/models", CATALOGUE), ("/api/ps", r#"{"models":[]}"#)]);
     let no_ps = serve_routes(&[("/v1/models", CATALOGUE)]);
     for (name, url) in [("Idle", &idle), ("Studio", &no_ps)] {
-        let e = h.add_server(name, url, None, None).unwrap_err();
+        let e = h.add_server(name, url, None).unwrap_err();
         assert_eq!(e.code, ErrorCode::BadInput, "{name}: {e:?}");
         assert_eq!(models_to_choose(&e), ["deepseek-r1:8b", "gemma3:1b", "qwen3.8-mtp-uncensored:27b"], "{name}");
         assert!(e.message.contains("lists 3 chat models"), "{e:?}");
         assert!(e.remediation.as_deref().is_some_and(|r| r.contains("deepseek-r1:8b, gemma3:1b")), "{e:?}");
     }
-    assert_eq!(h.add_server("Studio", &no_ps, Some("gemma3:1b"), None).unwrap(), "gemma3:1b", "the chosen one is added");
+    assert_eq!(h.add_server("Studio", &no_ps, Some("gemma3:1b")).unwrap(), "gemma3:1b", "the chosen one is added");
     // One chat model beside an embedding one: nothing to choose.
     let one = serve_routes(&[("/v1/models", r#"{"object":"list","data":[{"id":"nomic-embed-text"},{"id":"qwen3:8b"}]}"#)]);
-    assert_eq!(h.add_server("One", &one, None, None).unwrap(), "qwen3:8b");
+    assert_eq!(h.add_server("One", &one, None).unwrap(), "qwen3:8b");
     assert!(models_to_choose(&ToolError::invalid("other")).is_empty(), "other errors offer nothing");
     let names: Vec<_> = h.backends().into_iter().map(|b| b.name).collect();
     assert!(!names.iter().any(|n| n == "Idle"), "nothing added while a choice is owed: {names:?}");
@@ -1290,18 +644,18 @@ fn a_server_added_without_a_model_gets_the_one_it_has_loaded() {
 fn a_server_is_added_by_its_address() {
     let (h, _d) = hub();
     let url = serve("200 OK", r#"{"object":"list","data":[{"id":"nomic-embed-text"},{"id":"qwen3:8b"}]}"#);
-    assert_eq!(h.add_server(" Studio box ", &format!("{url}/"), None, Some(" sk-test ".into())).unwrap(), "qwen3:8b");
+    assert_eq!(h.add_server(" Studio box ", &format!("{url}/"), None).unwrap(), "qwen3:8b");
     let b = h.backends().into_iter().find(|b| b.name == "Studio box").unwrap();
     assert_eq!((b.kind, b.model.as_str(), b.base_url.as_deref()), (BackendKind::OpenaiCompatible, "qwen3:8b", Some(url.as_str())));
-    assert_eq!(h.add_server("Named", &url, Some("llama3"), None).unwrap(), "llama3", "a named model is kept");
-    assert!(h.add_server("Web page", &serve("404 Not Found", "nope"), None, None).is_err(), "not a model server");
-    assert!(h.add_server("Empty", &serve("200 OK", r#"{"object":"list","data":[]}"#), None, None).is_err(), "no models to use");
+    assert_eq!(h.add_server("Named", &url, Some("llama3")).unwrap(), "llama3", "a named model is kept");
+    assert!(h.add_server("Web page", &serve("404 Not Found", "nope"), None).is_err(), "not a model server");
+    assert!(h.add_server("Empty", &serve("200 OK", r#"{"object":"list","data":[]}"#), None).is_err(), "no models to use");
     let embeddings = serve("200 OK", r#"{"object":"list","data":[{"id":"nomic-embed-text"}]}"#);
-    let error = h.add_server("Embeddings", &embeddings, None, None).unwrap_err();
+    let error = h.add_server("Embeddings", &embeddings, None).unwrap_err();
     assert_eq!(error.code, ErrorCode::NotFound);
     assert!(error.message.contains("model that can chat"));
-    assert!(h.add_server("No scheme", "192.168.1.20:11434/v1", None, None).is_err());
-    assert!(h.add_server(" ", &url, None, None).is_err());
+    assert!(h.add_server("No scheme", "192.168.1.20:11434/v1", None).is_err());
+    assert!(h.add_server(" ", &url, None).is_err());
     assert_eq!(h.backends().len(), 2, "only the ones that answered");
 }
 
@@ -1318,7 +672,7 @@ fn a_server_that_was_reached_but_slow_is_told_to_wait() {
         std::thread::sleep(Duration::from_secs(10));
         drop(held);
     });
-    let e = h.add_server_within("Slow box", &url, None, None, Duration::from_secs(2), &Default::default()).unwrap_err();
+    let e = h.add_server_within("Slow box", &url, None, Duration::from_secs(2), &Default::default()).unwrap_err();
     assert_eq!(e.code, ErrorCode::TimedOut, "{e:?}");
     let advice = e.remediation.clone().unwrap_or_default();
     assert!(advice.contains("was reached") && advice.contains("2 seconds") && advice.contains("loading a model"), "{advice}");
@@ -1326,7 +680,7 @@ fn a_server_that_was_reached_but_slow_is_told_to_wait() {
     assert!(h.backends().is_empty(), "nothing added");
     // Nothing listening (port zero refuses): still told to check the address, without the message
     // again in brackets.
-    let e = h.add_server("Nobody", "http://127.0.0.1:0/v1", None, None).unwrap_err();
+    let e = h.add_server("Nobody", "http://127.0.0.1:0/v1", None).unwrap_err();
     let advice = e.remediation.clone().unwrap_or_default();
     assert!(advice.contains("Check the address") && !advice.contains(&e.message), "{advice}");
 }
@@ -1350,7 +704,7 @@ fn adding_a_slow_server_can_be_stopped() {
         later.cancel();
     });
     let started = std::time::Instant::now();
-    let e = h.add_server_until("Slow box", &url, None, None, &cancel).unwrap_err();
+    let e = h.add_server_until("Slow box", &url, None, &cancel).unwrap_err();
     assert_eq!(e.code, ErrorCode::Cancelled, "{e:?}");
     assert!(started.elapsed() < Duration::from_secs(5), "stopped at once, not after the wait: {:?}", started.elapsed());
     assert!(e.remediation.is_none(), "a stop isn't a bad address: {e:?}");
@@ -1365,7 +719,7 @@ fn a_backend_context_budget_reaches_the_model() {
     )
     .unwrap();
     let entry = AiConfig::from_table(&table).unwrap().backends.remove(0);
-    hub.add_backend_with(entry, None).unwrap();
+    hub.add_backend_with(entry).unwrap();
     let slot = hub.build_model(&hub.entry("Local").unwrap()).unwrap();
     assert_eq!(slot.context_tokens, 8000);
     let saved = AiConfig::from_settings(&Settings::load_from(&dir.path().join("config.toml")));
@@ -1375,36 +729,29 @@ fn a_backend_context_budget_reaches_the_model() {
 /// #374: a remote OpenAI-compatible service was treated as a local model: a 24K-token context
 /// and a cost of nothing. Only a server on this computer or its network is local.
 #[test]
-fn only_an_openai_compatible_server_nearby_is_local() {
+fn only_a_server_on_this_computer_or_its_network_is_added() {
     let (h, _d) = hub();
-    for (name, base, local) in [
-        ("Ollama", "http://127.0.0.1:11434/v1", true),
-        ("LM Studio box", "http://192.168.1.20:1234/v1", true),
-        ("Docker Ollama", "http://ollama:11434/v1", true),
-        ("IPv6 link-local", "http://[fe80::1]:11434/v1", true),
-        ("Z.ai", "https://api.z.ai/api/coding/paas/v4", false),
-        ("Public vLLM", "http://8.8.8.8:8000/v1", false),
+    for (name, base) in [
+        ("Ollama", "http://127.0.0.1:11434/v1"),
+        ("LM Studio box", "http://192.168.1.20:1234/v1"),
+        ("Docker Ollama", "http://ollama:11434/v1"),
+        ("IPv6 link-local", "http://[fe80::1]:11434/v1"),
     ] {
-        add(&h, name, BackendKind::OpenaiCompatible, base, None);
-        let slot = h.build_model(&h.entry(name).unwrap()).unwrap();
-        assert_eq!(slot.local, local, "{name} at {base}");
+        add(&h, name, BackendKind::OpenaiCompatible, base);
+        assert!(h.build_model(&h.entry(name).unwrap()).unwrap().local, "{name} at {base}");
     }
-    h.add_backend(
-        BackendConfig { name: "Default".into(), kind: BackendKind::OpenaiCompatible, model: String::new(), base_url: None, ssh_host: None, enabled: true },
-        None,
-    )
-    .unwrap();
+    // A server off this network isn't one of yours: adding it is refused, in words.
+    for (name, base) in [("Z.ai", "https://api.z.ai/api/coding/paas/v4"), ("Public vLLM", "http://8.8.8.8:8000/v1")] {
+        let e = h.add_server(name, base, None).unwrap_err();
+        assert_eq!(e.code, ErrorCode::BadInput, "{name} at {base}");
+        assert!(e.message.contains("not a server on this computer") && e.remediation.is_some(), "{e:?}");
+    }
+    h.add_backend(BackendConfig { name: "Default".into(), kind: BackendKind::OpenaiCompatible, model: String::new(), base_url: None, enabled: true }).unwrap();
     assert!(h.build_model(&h.entry("Default").unwrap()).unwrap().local, "no address means Ollama on this computer");
-    add(&h, "OpenAI", BackendKind::Openai, "http://127.0.0.1:9/v1", Some("sk-test"));
-    assert!(!h.build_model(&h.entry("OpenAI").unwrap()).unwrap().local, "only OpenAI-compatible servers can be local");
 }
 
-fn add(h: &AiHub, name: &str, kind: BackendKind, base: &str, key: Option<&str>) {
-    h.add_backend(
-        BackendConfig { name: name.into(), kind, model: String::new(), base_url: Some(base.into()), ssh_host: None, enabled: true },
-        key.map(str::to_string),
-    )
-    .unwrap();
+fn add(h: &AiHub, name: &str, kind: BackendKind, base: &str) {
+    h.add_backend(BackendConfig { name: name.into(), kind, model: String::new(), base_url: Some(base.into()), enabled: true }).unwrap();
 }
 
 fn run(c: &mut Box<dyn Conversation>, text: &str) -> Vec<AgentEvent> {
@@ -1425,161 +772,6 @@ fn run(c: &mut Box<dyn Conversation>, text: &str) -> Vec<AgentEvent> {
 }
 
 #[test]
-fn anthropic_streaming_tool_loop_through_the_engine() {
-    let turn1 = sse(&[
-        json!({"type":"message_start","message":{"model":"claude-opus-5-5","usage":{"input_tokens":100,"output_tokens":1}}}),
-        json!({"type":"ping"}),
-        json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
-        json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan"}}),
-        json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"SIG"}}),
-        json!({"type":"content_block_stop","index":0}),
-        json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}),
-        json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Checking"}}),
-        json!({"type":"content_block_stop","index":1}),
-        json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"tu_1","name":"core_session_show","input":{}}}),
-        json!({"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{"}}),
-        json!({"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"}"}}),
-        json!({"type":"content_block_stop","index":2}),
-        json!({"type":"content_block_start","index":3,"content_block":{"type":"tool_use","id":"tu_2","name":"core_targets_list","input":{}}}),
-        json!({"type":"content_block_stop","index":3}),
-        json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":40}}),
-        json!({"type":"message_stop"}),
-    ]);
-    let turn2 = sse(&[
-        json!({"type":"message_start","message":{"model":"claude-opus-5-5","usage":{"input_tokens":200,"cache_read_input_tokens":90}}}),
-        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
-        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" Nothing is open."}}),
-        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":10}}),
-        json!({"type":"message_stop"}),
-    ]);
-    let (url, seen) = mock(vec![(200, "text/event-stream", turn1), (200, "text/event-stream", turn2)]);
-    let (h, _d) = hub();
-    add(&h, "Claude", BackendKind::Anthropic, &url, Some("sk-test-123"));
-    let mut c = h.start(None, true).unwrap();
-    let ev = run(&mut c, "How does the session look?");
-    let text: String = ev.iter().filter_map(|e| if let AgentEvent::TextDelta { text } = e { Some(text.as_str()) } else { None }).collect();
-    assert_eq!(text, "Checking Nothing is open.");
-    assert!(ev.iter().any(|e| matches!(e, AgentEvent::ToolFinished { tool, ok: true, .. } if tool == "core_session_show")));
-    assert!(ev.iter().any(|e| matches!(e, AgentEvent::ToolFinished { tool, ok: true, .. } if tool == "core_targets_list")));
-    let AgentEvent::TurnDone { backend, input_tokens, output_tokens, cost_usd, .. } = ev.last().unwrap().clone() else { panic!() };
-    // The 90 cached tokens count as input, as agent apps report them.
-    assert_eq!((backend.as_str(), input_tokens, output_tokens), ("Claude", 390, 50));
-    assert!(cost_usd.unwrap() > 0.0);
-
-    let seen = seen.lock().unwrap();
-    assert_eq!(seen.len(), 2);
-    let r1 = &seen[0];
-    assert_eq!(r1.path, "/v1/messages");
-    assert_eq!(r1.header("x-api-key"), Some("sk-test-123"));
-    assert_eq!(r1.header("anthropic-version"), Some("2023-06-01"));
-    assert_eq!(r1.header("anthropic-beta"), Some("thinking-binding-controls-2026-08-01,server-side-fallback-2026-07-01"));
-    assert_eq!(r1.header("user-agent"), Some("CraftAnything-dev"));
-    let b = &r1.body;
-    assert_eq!(b["model"], "claude-opus-5-5");
-    assert_eq!(b["stream"], true);
-    assert_eq!(b["max_tokens"], 64000);
-    assert_eq!(b["thinking"]["type"], "adaptive");
-    assert_eq!(b["output_config"]["effort"], "high");
-    assert_eq!(b["fallbacks"], "default");
-    assert_eq!(b["tool_choice"]["type"], "auto");
-    assert_eq!(b["system"][0]["cache_control"]["type"], "ephemeral");
-    assert!(b["system"][0]["text"].as_str().unwrap().contains("Investigation so far"));
-    let tools = b["tools"].as_array().unwrap();
-    let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    let mut sorted = names.clone();
-    sorted.sort();
-    assert_eq!(names, sorted, "tool order is deterministic");
-    assert!(names.contains(&"core_session_show") && names.contains(&"enable_toolset") && names.contains(&"core_handoff_write"));
-    assert!(!names.contains(&"native_cursor_show"), "non-Core tools wait for enable_toolset");
-    assert_eq!(tools.last().unwrap()["cache_control"]["type"], "ephemeral");
-    assert!(tools.iter().all(|t| t["input_schema"]["type"] == "object"));
-    // Turn 2 replays thinking (with signature) and returns BOTH results in ONE user message.
-    let msgs = seen[1].body["messages"].as_array().unwrap();
-    assert_eq!(msgs.len(), 3);
-    assert_eq!(msgs[1]["content"][0], json!({"type":"thinking","thinking":"plan","signature":"SIG"}));
-    let results = msgs[2]["content"].as_array().unwrap();
-    assert_eq!(msgs[2]["role"], "user");
-    assert_eq!(results.len(), 2);
-    assert_eq!(results[0]["tool_use_id"], "tu_1");
-    assert_eq!(results[1]["tool_use_id"], "tu_2");
-    assert_eq!(results[0]["is_error"], false);
-    assert!(results[0]["content"].as_str().unwrap().contains("deep"), "test sessions are in Deep mode");
-    // the key is never stored in settings
-    let saved = std::fs::read_to_string(_d.path().join("config.toml")).unwrap();
-    assert!(!saved.contains("sk-test-123"));
-}
-
-#[test]
-fn anthropic_refusal_and_http_errors() {
-    let refusal = sse(&[
-        json!({"type":"message_start","message":{"model":"claude-opus-5-5","usage":{"input_tokens":5}}}),
-        json!({"type":"message_delta","delta":{"stop_reason":"refusal"},"usage":{"output_tokens":0}}),
-        json!({"type":"message_stop"}),
-    ]);
-    let (url, _seen) = mock(vec![
-        (200, "text/event-stream", refusal),
-        (401, "application/json", r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#.into()),
-    ]);
-    let (h, _d) = hub();
-    add(&h, "Claude", BackendKind::Anthropic, &url, Some("k"));
-    let mut c = h.start(Some("Claude"), false).unwrap();
-    let ev = run(&mut c, "q");
-    assert!(ev.iter().any(|e| matches!(e, AgentEvent::Error { message, .. } if message.contains("declined"))));
-    let ev = run(&mut c, "q2");
-    assert!(
-        ev.iter().any(|e| matches!(e, AgentEvent::Error { message, remediation: Some(r), .. } if message.contains("invalid x-api-key") && r.contains("key"))),
-        "{ev:?}"
-    );
-}
-
-/// A service, or a proxy in front of it, can repeat the key or words from the request in its
-/// error: in a JSON error's message, type or code, in a plain-text body, or in a stream's error
-/// event. None of it reaches the failure log, in the error, the service's code or the advice. The
-/// marker is written like an error code (lower-case letters and an underscore), so only a list of
-/// known codes keeps it out; a known code is still kept (R5.5).
-#[test]
-fn a_failure_log_leaves_out_what_the_service_repeats_of_the_key_and_the_request() {
-    let key = "sk-test-reflected-key";
-    let marker = "quokka_umbrella";
-    let reflected = format!("key {key} may not ask about the {marker}");
-    let stream_error = |kind: &str| {
-        sse(&[
-            json!({"type":"message_start","message":{"model":"claude-opus-5-5","usage":{"input_tokens":5}}}),
-            json!({"type":"error","error":{"type":kind,"message":reflected}}),
-        ])
-    };
-    let (url, _seen) = mock(vec![
-        (401, "application/json", json!({"type":"error","error":{"type":marker,"message":reflected}}).to_string()),
-        (400, "application/json", json!({"error":{"code":marker,"message":reflected}}).to_string()),
-        (400, "text/plain", format!("Rejected by the proxy: {reflected}")),
-        (200, "text/event-stream", stream_error(marker)),
-        (200, "text/event-stream", stream_error("invalid_request_error")),
-    ]);
-    let (h, _d) = hub();
-    add(&h, "Claude", BackendKind::Anthropic, &url, Some(key));
-    let mut c = h.start(Some("Claude"), false).unwrap();
-    let unknown = "The service's error code: not a known one";
-    let expected: [&[&str]; 5] = [
-        &["Error: NoPermission", "HTTP status: 401", unknown, "Diagnosis: The API key was rejected"],
-        &["Error: BadInput", "HTTP status: 400", unknown],
-        &["Error: BadInput", "HTTP status: 400"],
-        &["Error: ProgramFailed", unknown, "Diagnosis: Try again"],
-        &["Error: ProgramFailed", "The service's error code: invalid_request_error"],
-    ];
-    for (n, parts) in expected.iter().enumerate() {
-        let ev = run(&mut c, &format!("a question about the {marker}, take {n}"));
-        let log = ev.iter().find_map(|e| if let AgentEvent::Error { log, .. } = e { log.clone() } else { None });
-        let text = std::fs::read_to_string(log.unwrap_or_else(|| panic!("no log for take {n}: {ev:?}"))).unwrap();
-        for hidden in [key, marker, "may not ask"] {
-            assert!(!text.contains(hidden), "take {n}, {hidden}: {text}");
-        }
-        for part in *parts {
-            assert!(text.contains(part), "take {n}, {part}: {text}");
-        }
-    }
-}
-
-#[test]
 fn openai_streaming_tool_loop() {
     let t1 = chat_sse(&[
         json!({"model":"gpt-x","choices":[{"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"core_session_show","arguments":""}}]}}]}),
@@ -1590,13 +782,12 @@ fn openai_streaming_tool_loop() {
     let t2 = chat_sse(&[json!({"choices":[{"delta":{"content":"Nothing open."},"finish_reason":"stop"}]})]);
     let (url, seen) = mock(vec![(200, "text/event-stream", t1), (200, "text/event-stream", t2)]);
     let (h, _d) = hub();
-    add(&h, "GPT", BackendKind::Openai, &url, Some("sk-o"));
+    add(&h, "GPT", BackendKind::OpenaiCompatible, &url);
     let mut c = h.start(Some("GPT"), true).unwrap();
     let ev = run(&mut c, "status?");
     assert!(ev.iter().any(|e| matches!(e, AgentEvent::TextDelta { text } if text == "Nothing open.")));
     let seen = seen.lock().unwrap();
     assert_eq!(seen[0].path, "/chat/completions");
-    assert_eq!(seen[0].header("authorization"), Some("Bearer sk-o"));
     assert_eq!(seen[0].body["stream_options"]["include_usage"], true);
     assert_eq!(seen[0].body["tool_choice"], "auto");
     let msgs = seen[1].body["messages"].as_array().unwrap();
@@ -1621,7 +812,7 @@ fn native_tool_stop_reasons_are_respected_before_execution() {
         }
         let (url, seen) = mock(responses);
         let (h, _dir) = hub();
-        add(&h, "GPT", BackendKind::Openai, &url, Some("sk-test"));
+        add(&h, "GPT", BackendKind::OpenaiCompatible, &url);
         let mut conversation = h.start(Some("GPT"), false).unwrap();
         let events = run(&mut conversation, "status?");
         let started = events.iter().filter(|event| matches!(event, AgentEvent::ToolStarted { .. })).count();
@@ -1655,7 +846,7 @@ fn assert_unexecuted_native_tool_calls_are_paired(finish: &str) {
     let last = chat_sse(&[json!({"choices":[{"delta":{"content":"Done."},"finish_reason":"stop"}]})]);
     let (url, seen) = mock(vec![(200, "text/event-stream", first), (200, "text/event-stream", last)]);
     let (h, _dir) = hub();
-    add(&h, "GPT", BackendKind::Openai, &url, Some("sk-test"));
+    add(&h, "GPT", BackendKind::OpenaiCompatible, &url);
     let mut conversation = h.start(Some("GPT"), false).unwrap();
     let mut events = run(&mut conversation, "status?");
     if finish != "pause_turn" {
@@ -1714,11 +905,11 @@ fn local_server_without_tools_falls_back_to_react() {
         (200, "text/event-stream", t2),
     ]);
     let (h, _d) = hub();
-    add(&h, "Tiny", BackendKind::OpenaiCompatible, &format!("{url}/v1"), None);
+    add(&h, "Tiny", BackendKind::OpenaiCompatible, &format!("{url}/v1"));
     let mut c = h.start(Some("Tiny"), true).unwrap();
     let ev = run(&mut c, "status?");
     assert!(ev.iter().any(|e| matches!(e, AgentEvent::ToolFinished { tool, ok: true, .. } if tool == "core_session_show")), "{ev:?}");
-    assert!(matches!(ev.last(), Some(AgentEvent::TurnDone { cost_usd: Some(c), .. }) if *c == 0.0));
+    assert!(matches!(ev.last(), Some(AgentEvent::TurnDone { tokens_unknown: false, .. })), "{ev:?}");
     let seen = seen.lock().unwrap();
     assert!(seen[0].body.get("tools").is_some());
     assert!(seen[0].header("authorization").is_none());
@@ -1743,7 +934,7 @@ fn a_model_can_correct_an_array_sent_to_a_string_parameter() {
         (200, "text/event-stream", chat_sse(&[json!({"choices":[{"delta":{"content":"Recorded."},"finish_reason":"stop"}]})])),
     ]);
     let (h, _d) = hub();
-    add(&h, "Local", BackendKind::OpenaiCompatible, &url, None);
+    add(&h, "Local", BackendKind::OpenaiCompatible, &url);
     let mut c = h.start(Some("Local"), true).unwrap();
     let events = run(&mut c, "Record what remains unknown.");
     let completed: Vec<_> = events
@@ -1779,15 +970,9 @@ fn json_text_tool_calls_execute_through_both_protocols() {
             let t2 = chat_sse(&[json!({"choices":[{"delta":{"content":"Nothing open."},"finish_reason":"stop"}]})]);
             let (url, seen) = mock(vec![(200, "text/event-stream", t1), (200, "text/event-stream", t2)]);
             let (hub, _dir) = hub();
-            let config = BackendConfig {
-                name: "Local".into(),
-                kind: BackendKind::OpenaiCompatible,
-                model: "scripted".into(),
-                base_url: Some(url),
-                ssh_host: None,
-                enabled: true,
-            };
-            hub.add_backend_with(BackendEntry { config, options: BackendOptions { react_fallback: Some(react), ..Default::default() } }, None).unwrap();
+            let config =
+                BackendConfig { name: "Local".into(), kind: BackendKind::OpenaiCompatible, model: "scripted".into(), base_url: Some(url), enabled: true };
+            hub.add_backend_with(BackendEntry { config, options: BackendOptions { react_fallback: Some(react), ..Default::default() } }).unwrap();
             let mut conversation = hub.start(Some("Local"), true).unwrap();
             let events = run(&mut conversation, "status?");
             assert_eq!(
@@ -1818,15 +1003,8 @@ fn react_action_errors_still_reach_the_tool_loop() {
         .map(|text| (200, "text/event-stream", chat_sse(&[json!({"choices":[{"delta":{"content":text},"finish_reason":"stop"}]})])));
     let (url, seen) = mock(replies.into());
     let (hub, _dir) = hub();
-    let config = BackendConfig {
-        name: "Local".into(),
-        kind: BackendKind::OpenaiCompatible,
-        model: "scripted".into(),
-        base_url: Some(url),
-        ssh_host: None,
-        enabled: true,
-    };
-    hub.add_backend_with(BackendEntry { config, options: BackendOptions { react_fallback: Some(true), ..Default::default() } }, None).unwrap();
+    let config = BackendConfig { name: "Local".into(), kind: BackendKind::OpenaiCompatible, model: "scripted".into(), base_url: Some(url), enabled: true };
+    hub.add_backend_with(BackendEntry { config, options: BackendOptions { react_fallback: Some(true), ..Default::default() } }).unwrap();
     let mut conversation = hub.start(Some("Local"), true).unwrap();
     let events = run(&mut conversation, "status?");
     assert!(events.iter().any(|e| matches!(e, AgentEvent::ToolFinished { tool, ok: false, .. } if tool == "missing_tool")), "{events:?}");
@@ -1849,15 +1027,8 @@ fn fenced_legacy_react_calls_still_execute() {
             .map(|text| (200, "text/event-stream", chat_sse(&[json!({"choices":[{"delta":{"content":text},"finish_reason":"stop"}]})])));
         let (url, seen) = mock(replies.into());
         let (hub, _dir) = hub();
-        let config = BackendConfig {
-            name: "Local".into(),
-            kind: BackendKind::OpenaiCompatible,
-            model: "scripted".into(),
-            base_url: Some(url),
-            ssh_host: None,
-            enabled: true,
-        };
-        hub.add_backend_with(BackendEntry { config, options: BackendOptions { react_fallback: Some(true), ..Default::default() } }, None).unwrap();
+        let config = BackendConfig { name: "Local".into(), kind: BackendKind::OpenaiCompatible, model: "scripted".into(), base_url: Some(url), enabled: true };
+        hub.add_backend_with(BackendEntry { config, options: BackendOptions { react_fallback: Some(true), ..Default::default() } }).unwrap();
         let mut conversation = hub.start(Some("Local"), true).unwrap();
         let events = run(&mut conversation, "status?");
         assert_eq!(
@@ -1883,15 +1054,8 @@ fn a_qwen_markup_call_to_a_missing_tool_is_answered_and_the_build_goes_on() {
         .map(|text| (200, "text/event-stream", chat_sse(&[json!({"choices":[{"delta":{"content":text},"finish_reason":"stop"}]})])));
     let (url, seen) = mock(replies.into());
     let (hub, _dir) = hub();
-    let config = BackendConfig {
-        name: "Local".into(),
-        kind: BackendKind::OpenaiCompatible,
-        model: "scripted".into(),
-        base_url: Some(url),
-        ssh_host: None,
-        enabled: true,
-    };
-    hub.add_backend_with(BackendEntry { config, options: BackendOptions::default() }, None).unwrap();
+    let config = BackendConfig { name: "Local".into(), kind: BackendKind::OpenaiCompatible, model: "scripted".into(), base_url: Some(url), enabled: true };
+    hub.add_backend_with(BackendEntry { config, options: BackendOptions::default() }).unwrap();
     let mut conversation = hub.start(Some("Local"), true).unwrap();
     let events = run(&mut conversation, "status?");
     assert_eq!(events.iter().filter(|e| matches!(e, AgentEvent::ToolFinished { tool, ok: true, .. } if tool == "core_session_show")).count(), 1, "{events:?}");
@@ -1908,7 +1072,7 @@ fn a_qwen_markup_call_to_a_missing_tool_is_answered_and_the_build_goes_on() {
 }
 
 #[test]
-fn a_picture_reaches_each_api_the_way_it_expects() {
+fn a_picture_reaches_the_model_server_the_way_it_expects() {
     use crate::model::{Block, Effort, Msg, Speaker, Stop, TurnRequest};
     let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
     let data = "iVBORw0KGgoAAAANSUhEUg==";
@@ -1920,7 +1084,7 @@ fn a_picture_reaches_each_api_the_way_it_expects() {
     let resumed = message(Block::Image { media_type: "image/png".into(), name: "now.png".into(), data: String::new() });
     let note = Block::image_note("now.png");
 
-    // OpenAI-style servers (llama.cpp, LM Studio, Ollama, OpenRouter): the content becomes parts.
+    // OpenAI-style servers (llama.cpp, LM Studio, Ollama, vLLM): the content becomes parts.
     for react in [false, true] {
         let reply = chat_sse(&[json!({"choices":[{"delta":{"content":"Done."},"finish_reason":"stop"}]})]);
         let (url, seen) = mock(vec![(200, "text/event-stream", reply.clone()), (200, "text/event-stream", reply)]);
@@ -1944,24 +1108,6 @@ fn a_picture_reaches_each_api_the_way_it_expects() {
         // Once its bytes are gone, the note goes in its place, and the content is a string again.
         assert_eq!(sent(1), json!({"role": "user", "content": format!("Here's how it looks now. {note}Close the gap.")}), "react={react}");
     }
-
-    // Anthropic: an image block with a base64 source.
-    let reply = sse(&[
-        json!({"type":"message_start","message":{"model":"claude-opus-5-5","usage":{"input_tokens":10,"output_tokens":1}}}),
-        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
-        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Done."}}),
-        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}),
-        json!({"type":"message_stop"}),
-    ]);
-    let (url, seen) = mock(vec![(200, "text/event-stream", reply.clone()), (200, "text/event-stream", reply)]);
-    let mut model = anthropic::Anthropic::new(Some(&url), "sk-test-123".into(), "claude-opus-5-5");
-    for messages in [std::slice::from_ref(&shown), std::slice::from_ref(&resumed)] {
-        let request = TurnRequest { system: "S", messages, tools: &[], effort: Effort::Low, max_tokens: 100 };
-        model.turn(&request, &mut |_| {}, &Stop::default()).unwrap();
-    }
-    let seen = seen.lock().unwrap();
-    assert_eq!(seen[0].body["messages"][0]["content"][1], json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}}));
-    assert_eq!(seen[1].body["messages"][0]["content"][1], json!({"type": "text", "text": note}));
 }
 
 #[test]
@@ -2049,27 +1195,27 @@ fn native_tool_calls_are_not_duplicated_by_json_text() {
 }
 
 #[test]
-fn hub_config_keys_and_test_backend() {
-    let t = sse(&[
-        json!({"type":"message_start","message":{"model":"claude-haiku-5-5","usage":{"input_tokens":3}}}),
-        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"ready"}}),
-        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}),
-        json!({"type":"message_stop"}),
+fn hub_config_and_test_backend() {
+    let t = chat_sse(&[json!({"id":"1","model":"qwen3:8b","choices":[{"delta":{"content":"ready"},"finish_reason":"stop"}]})]);
+    let models = json!({"data":[{"id":"qwen3:8b"},{"id":"gemma3:1b"}]}).to_string();
+    let models2 = models.clone();
+    let (url, seen) = mock(vec![
+        (200, "text/event-stream", t),
+        (200, "application/json", models.clone()),
+        (200, "application/json", models.clone()),
+        (200, "application/json", models2),
+        (200, "application/json", models),
     ]);
-    let models = json!({"data":[{"id":"claude-opus-5-5"},{"id":"claude-haiku-5-5"}]}).to_string();
-    let (url, seen) = mock(vec![(200, "text/event-stream", t), (200, "application/json", models.clone()), (200, "application/json", models)]);
     let (h, d) = hub();
     assert!(h.backends().is_empty());
     assert!(h.start(None, true).is_err());
-    add(&h, "Claude", BackendKind::Anthropic, &url, Some("k1"));
-    add(&h, "Local", BackendKind::OpenaiCompatible, "http://127.0.0.1:9/v1", None);
+    add(&h, "Box", BackendKind::OpenaiCompatible, &url);
+    add(&h, "Local", BackendKind::OpenaiCompatible, "http://127.0.0.1:9/v1");
     assert_eq!(h.backends().len(), 2);
-    assert!(h.has_key("Claude") && h.has_key("Local"));
-    let r = h.test_backend("Claude").unwrap();
+    let r = h.test_backend("Box").unwrap();
     assert_eq!((r.reply.as_str(), r.version_only), ("ready", false));
-    assert_eq!(r.model, "claude-haiku-5-5");
-    assert_eq!(seen.lock().unwrap()[0].body["output_config"]["effort"], "high");
-    assert_eq!(h.list_models("Claude").unwrap(), vec!["claude-opus-5-5", "claude-haiku-5-5"]);
+    assert_eq!(r.model, "qwen3:8b");
+    assert_eq!(h.list_models("Box").unwrap(), vec!["qwen3:8b", "gemma3:1b"]);
     let reach = h.check_reachability();
     assert_eq!(reach.len(), 2);
     assert!(reach[0].1.is_ok(), "{reach:?}");
@@ -2077,77 +1223,11 @@ fn hub_config_keys_and_test_backend() {
     // settings persisted to the file; reload shows both
     let s = Settings::load_from(&d.path().join("config.toml"));
     assert_eq!(AiConfig::from_settings(&s).backends.len(), 2);
-    assert!(h.remove_backend("Claude").unwrap());
-    assert!(!h.remove_backend("Claude").unwrap());
-    assert!(h.test_backend("Claude").is_err());
-    // missing key is a clear error
-    h.add_backend(
-        BackendConfig {
-            name: "NoKey".into(),
-            kind: BackendKind::Openrouter,
-            model: String::new(),
-            base_url: Some("http://127.0.0.1:9".into()),
-            ssh_host: None,
-            enabled: true,
-        },
-        None,
-    )
-    .unwrap();
-    if std::env::var("OPENROUTER_API_KEY").is_err() {
-        let e = h.start(Some("NoKey"), true).err().unwrap();
-        assert_eq!(e.code, ErrorCode::BadSettings);
-    }
+    assert!(h.remove_backend("Box").unwrap());
+    assert!(!h.remove_backend("Box").unwrap());
+    assert!(h.test_backend("Box").is_err());
     assert!(h.compare("Local", "Local", true).is_err());
-}
-
-/// #1358: a key saved for an API backend can be replaced or forgotten without removing the
-/// backend or its settings, so a rotated key isn't hidden behind an older one.
-#[test]
-fn a_saved_api_key_can_be_replaced_or_forgotten() {
-    let (h, _d) = hub();
-    add(&h, "OpenAI", BackendKind::Openai, "https://api.openai.com/v1", Some("sk-old"));
-    assert_eq!(h.stored_backend_keys().get("OpenAI"), Some(&true));
-    assert!(h.saved_backend_key("OpenAI").unwrap());
-    h.set_backend_key("OpenAI", " sk-new ").unwrap();
-    assert_eq!(h.keys.get("OpenAI").as_deref(), Some("sk-new"));
-    assert_eq!(h.key_for(&h.entry("OpenAI").unwrap()).unwrap(), "sk-new", "the replacement is the key a request uses");
-    h.remove_backend_key("OpenAI").unwrap();
-    assert_eq!(h.stored_backend_keys().get("OpenAI"), Some(&false));
-    assert!(!h.saved_backend_key("OpenAI").unwrap());
-    assert!(h.backends().iter().any(|b| b.name == "OpenAI"), "the backend stays");
-    assert!(h.set_backend_key("OpenAI", "   ").is_err(), "an empty key is refused");
-    assert!(h.set_backend_key("No such backend", "sk-new").is_err());
-    assert!(h.remove_backend_key("No such backend").is_err());
-    add(&h, "Agent", BackendKind::AgentCli, "", None);
-    assert!(!h.stored_backend_keys().contains_key("Agent"), "an agent app has no saved key here");
-    assert!(h.saved_backend_key("Agent").is_err());
-    assert!(h.set_backend_key("Agent", "sk-new").is_err(), "a coding agent keeps its own sign-in");
-    assert!(h.remove_backend_key("Agent").is_err());
-}
-
-/// A key save and another key or backend change wait for each other: a save can't write the key
-/// after a remove has deleted the backend and its key.
-#[test]
-fn a_key_save_waits_for_another_backend_change() {
-    let (h, _d) = hub();
-    add(&h, "OpenAI", BackendKind::Openai, "https://api.openai.com/v1", None);
-    let h = Arc::new(h);
-    let edit = h.backend_edits.lock().unwrap();
-    let (started, started_rx) = std::sync::mpsc::channel();
-    let worker = {
-        let h = h.clone();
-        std::thread::spawn(move || {
-            started.send(()).unwrap();
-            h.set_backend_key("OpenAI", "sk-new")
-        })
-    };
-    started_rx.recv().unwrap();
-    // While another change holds the lock, the save can't reach the keychain.
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    assert!(!worker.is_finished(), "the save waits for the other backend change");
-    drop(edit);
-    worker.join().unwrap().unwrap();
-    assert_eq!(h.keys.get("OpenAI").as_deref(), Some("sk-new"));
+    let _ = seen;
 }
 
 /// A catalogue that names its API as text keeps its chat models and drops the others; an id with
@@ -2184,69 +1264,4 @@ fn a_model_list_handles_missing_api_and_padded_ids() {
     let (url, _) = mock(vec![(200, "application/json", models)]);
     let list = openai::OpenAi::compatible("Router", &url, None, "").list_models(Duration::from_secs(5)).unwrap();
     assert_eq!(list, vec!["openai/gpt-4o-mini", "anthropic/claude-sonnet-4-5"]);
-}
-
-/// #369: when OpenRouter has no provider that supports tools for a model (404 once only those are
-/// asked for), the turn goes on with the text protocol instead of failing; the first request
-/// required parameters, the second sends no tools.
-#[test]
-fn openrouter_with_no_provider_for_tools_falls_back_to_the_text_protocol() {
-    use crate::model::{Effort, Msg, Stop, ToolDef, TurnRequest};
-    let tools = [ToolDef { name: "look".into(), description: "Look at a file".into(), schema: json!({"type":"object"}) }];
-    let messages = [Msg::user_text("hi")];
-    let request = TurnRequest { system: "S", messages: &messages, tools: &tools, effort: Effort::Low, max_tokens: 100 };
-    let none = json!({"error": {"code": 404, "message": "No endpoints found that can handle the requested parameters."}}).to_string();
-    let reply = chat_sse(&[json!({"choices":[{"delta":{"content":"hello"},"finish_reason":"stop"}]})]);
-    let (url, seen) = mock(vec![(404, "application/json", none), (200, "text/event-stream", reply)]);
-    let mut model = openai::OpenAi::openrouter(Some(&url), "k".into(), "moonshotai/kimi-k3");
-    let result = model.turn(&request, &mut |_| {}, &Stop::default()).unwrap();
-    assert_eq!(result.message.text(), "hello");
-    let seen = seen.lock().unwrap();
-    assert_eq!(seen.len(), 2, "one retry");
-    assert_eq!(seen[0].body["provider"], json!({"require_parameters": true}));
-    assert!(seen[0].body.get("tools").is_some());
-    assert!(seen[1].body.get("provider").is_none() && seen[1].body.get("tools").is_none(), "the second asks in text: {}", seen[1].body);
-}
-
-/// #1213: with no max_tokens, OpenRouter holds the model's whole output limit against the key's
-/// credit and answers 402 with what it can afford; the request is sent once more capped at that.
-#[test]
-fn openrouter_asks_again_for_an_answer_the_key_can_afford() {
-    use crate::model::{Effort, Msg, Stop, TurnRequest};
-    let messages = [Msg::user_text("hi")];
-    let request = TurnRequest { system: "S", messages: &messages, tools: &[], effort: Effort::Low, max_tokens: 100 };
-    let refusal = |n: u64| {
-        let message = format!(
-            "This request requires more credits, or fewer max_tokens. You requested up to 131072 tokens, but can only afford {n}. To increase, visit https://openrouter.ai/settings/credits and add more credits"
-        );
-        (402, "application/json", json!({"error": {"code": 402, "message": message}}).to_string())
-    };
-    let reply = || (200, "text/event-stream", chat_sse(&[json!({"choices":[{"delta":{"content":"hello"},"finish_reason":"stop"}]})]));
-    let (url, seen) = mock(vec![refusal(35063), reply(), reply()]);
-    let mut model = openai::OpenAi::openrouter(Some(&url), "k".into(), "moonshotai/kimi-k3.1-pro");
-    assert_eq!(model.turn(&request, &mut |_| {}, &Stop::default()).unwrap().message.text(), "hello");
-    assert_eq!(model.turn(&request, &mut |_| {}, &Stop::default()).unwrap().message.text(), "hello");
-    {
-        let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 3, "one retry, then the cap is kept");
-        assert!(seen[0].body.get("max_tokens").is_none());
-        assert_eq!(seen[1].body["max_tokens"], 35063);
-        assert_eq!(seen[2].body["max_tokens"], 35063, "the next turn doesn't ask for more again");
-    }
-
-    // Too little left to write a file, or the same refusal under the cap: it stays a billing error.
-    for (cap, n) in [(None, 1000), (Some(35063), 35063)] {
-        let (url, seen) = mock(vec![refusal(n), reply()]);
-        let mut model = openai::OpenAi::openrouter(Some(&url), "k".into(), "moonshotai/kimi-k3.1-pro");
-        model.answer_cap = cap;
-        let e = model.turn(&request, &mut |_| {}, &Stop::default()).unwrap_err();
-        assert!(e.message.contains("402"), "{}", e.message);
-        assert!(!crate::TurnFailure::from_api(&e).retryable());
-        assert_eq!(seen.lock().unwrap().len(), 1, "not asked again");
-    }
-    // Only OpenRouter is asked again.
-    let (url, seen) = mock(vec![refusal(35063), reply()]);
-    let mut other = openai::OpenAi::compatible("Other", &url, Some("k".into()), "m");
-    assert!(other.turn(&request, &mut |_| {}, &Stop::default()).is_err());
-    assert_eq!(seen.lock().unwrap().len(), 1);
 }

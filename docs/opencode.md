@@ -1,16 +1,13 @@
 # OpenCode as an AI backend
 
-Craft Anything can run OpenCode V2 locally or on an SSH host. OpenCode owns its provider
-connections and sign-in. Set these up in OpenCode on the computer where it will run.
+Craft Anything runs OpenCode V2 on this computer. OpenCode owns its provider connections and
+sign-in. Set these up in OpenCode on the computer where it runs.
 
 Model and thinking choices can be discovered, validated and saved. A run with an explicit
 selection goes through the native adapter (`opencode run --standalone`), which hands the run
 the Craft Anything MCP server in a config file named by `OPENCODE_CONFIG`; the person's own
-settings stay unchanged. Over SSH one `ssh` run checks that `craft-anything-cli` is on the
-remote PATH and writes the file on the host itself (`~/.cache/craft-anything/`, named by its
-content, kept private), so the remote run gets the same tools. The host needs
-`craft-anything-cli` on its PATH — install Craft Anything there (the app keeps the helper
-next to it). If the check fails, the turn stops before any work with the fix.
+settings stay unchanged. The file is written in this computer's temporary folder, named by its
+content and kept private, so the run gets the same tools as the app.
 
 **Which OpenCode.** Runs need OpenCode 2.x, whose `run` has `--standalone`. OpenCode's install
 script and npm's `opencode-ai` package still give the 1.x line (1.19.5 on 2026-11-08), which
@@ -29,14 +26,15 @@ an error that had no details. Open the desktop app before or after a build, not 
 
 ## Desktop
 
-1. Open **Settings → AI → Detect**, then add **OpenCode**, or **OpenCode on `<host>`**.
-   Remote suggestions come from SSH aliases; they do not confirm that OpenCode is installed.
-2. If needed, choose the local program, or enter its full path in **Remote program**.
+1. Open **Settings → AI → Detect**, then add **OpenCode**.
+2. If needed, choose the local program, or enter its full path.
 3. Under the backend, click **Change…** to load the models from that OpenCode installation.
 4. Choose a model and, if available, a **Thinking depth**, then **Apply**.
 
-The model picker lists only enabled chat models returned by OpenCode. Provider/model ids
-distinguish similarly named models and preserve custom aliases. The five thinking depths are
+The model picker lists only enabled chat models returned by OpenCode, plus the ids
+`opencode models` names for a provider an older config keeps outside V2's catalogue (a LiteLLM
+gateway, for one), since a run accepts them. Provider/model ids distinguish similarly named models
+and preserve custom aliases. The five thinking depths are
 **Low**, **Medium**, **High**, **Xhigh** and **Max**; only those reported as variants of the
 selected model are offered. A model can offer fewer depths, or none.
 
@@ -47,9 +45,7 @@ is marked unavailable; there is no fallback catalogue or silent downgrade.
 
 Discovery runs in the background with deadlines and output limits. Listing models launches
 the selected OpenCode process, may start its background service, and may update its cache;
-discovery is not read-only. Local queries explicitly use the current project directory;
-SSH queries use the remote shell's working directory, as the existing remote runner does.
-Local model lists are never substituted for a remote one.
+discovery is not read-only. Queries use the current project directory.
 Changing the program, backend settings or project invalidates an open picker. Saving an explicit
 choice checks it against the selected installation's live catalogue.
 If another task holds the session, opening or reloading the picker asks you to retry rather
@@ -67,9 +63,7 @@ craft-anything-cli ai model OpenCode my-provider/my-model --thinking high
 craft-anything-cli ai model OpenCode --thinking max
 craft-anything-cli ai model OpenCode --default
 
-craft-anything-cli ai add "OpenCode on studio" --kind agent_cli --model opencode --ssh-host studio
-craft-anything-cli ai program "OpenCode on studio" /opt/opencode/bin/opencode
-craft-anything-cli ai model "OpenCode on studio"
+craft-anything-cli ai program OpenCode /opt/opencode/bin/opencode
 ```
 
 Replace `my-provider/my-model` with an id from the listing. Listing an OpenCode backend also
@@ -101,7 +95,7 @@ OpenCode's defaults; a known variant embedded in an existing `cli_model` referen
 `cli_thinking`. A model-only command uses `opencode run --model provider/model`;
 adding a thinking depth uses `opencode run --model provider/model#variant`.
 The shared `Effort` type represents all five levels. OpenCode's `cli_thinking` remains a separate
-setting from API/Claude `effort`: an unavailable OpenCode variant is refused, never stepped down.
+setting from the API backend's `effort`: an unavailable OpenCode variant is refused, never stepped down.
 Hub and tool selections use the same save path: reread the settings file strictly, preserve unrelated
 disk changes, and reject a changed backend or project. Malformed settings are left untouched, and
 the session is updated only after a successful save.
@@ -115,8 +109,7 @@ The current ACP transport cannot select models or variants. An explicit choice b
 even if `acp = true` was previously set and runs natively. OpenCode V2 ignores
 `OPENCODE_CONFIG_CONTENT`, and plain `opencode run` hands the turn to the background service,
 which never sees the run's environment; so the adapter writes the server to a config file
-and starts a private server with `--standalone` (locally in this computer's temporary
-folder, over SSH on the host itself). V2 names a tool call `id` (V1: `callID`); both
+and starts a private server with `--standalone` in this computer's temporary folder. V2 names a tool call `id` (V1: `callID`); both
 are read, so tool calls reach the feed while the turn runs.
 
 A builder runs with `--auto`, so it never asks us before it edits. For a build, the same config
@@ -125,16 +118,17 @@ name in the project folder that Craft Anything keeps (`craft.json`, `feed.json`,
 `investigation.cany/`, `reference/`…, from `workspace::OWN_NAMES`) and everything under it.
 `checks/` is left out, since the builder keeps its notes there. OpenCode enforces a configured
 deny under `--auto`, and the rules hold whether the app is in `app/` or in the project folder
-itself. Every other edit goes on as before. The shell isn't covered: a command can still write
+itself. Every other edit goes on as before. The same rules deny OpenCode's own subagents
+(`subagent` on `*`): a local model server answers one request at a time, and subagents would ask
+it beside the turn and make both slower. The shell isn't covered: a command can still write
 anywhere, and a builder isn't kept out of folders outside the project (both wait on R2.2's
-approval decision). Chats and questions get the server alone.
+approval decision). Chats and questions get the server alone, and deny subagents too.
 
 A `--standalone` turn still keeps its session in OpenCode's shared storage. If the turn is
 stopped part-way, the session stays `running`, and the background service picks it up the next
 time it starts and carries on with the builder's commands (#1115, seen with 2.2.5 on Windows).
 So a local turn that doesn't finish (stopped, failed or timed out) deletes its session with
-`opencode session delete --standalone <id>`, which removes it without resuming it (over SSH, on
-the host). A turn that finishes keeps its session. While a turn runs, its session is recorded in
+`opencode session delete --standalone <id>`, which removes it without resuming it. A turn that finishes keeps its session. While a turn runs, its session is recorded in
 `logs/unfinished-sessions/` in the config folder, under a lock the system drops when Craft
 Anything ends; if Craft Anything is killed mid-turn, the desktop app sweeps the records when it
 starts, and the next agent turn or `craft-anything-cli uninstall` does too. A delete that
@@ -142,7 +136,9 @@ keeps failing is given up after three tries, with the command to run by hand.
 
 Model discovery uses `opencode api model.list --param location[directory]=...` (the V2
 `GET /api/model` operation). This keeps credentials and configuration resolution inside OpenCode.
-Global `--server` and `--standalone` arguments are shared with discovery. Without a `--server`,
+The ids `opencode models` lists are merged in too: a provider an older config keeps outside V2's
+catalogue (a LiteLLM gateway, for one) still runs, and the V2 API wouldn't show it. Global
+`--server` and `--standalone` arguments are shared with discovery. Without a `--server`,
 discovery adds `--standalone` itself, as runs do: plain `api` starts OpenCode's shared service,
 which resumes every unfinished session on the computer, in any project, and carries on with its
 commands (#1115). The model check before each turn is a discovery, so without it every build could

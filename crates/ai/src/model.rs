@@ -341,10 +341,27 @@ impl Stop {
     }
 }
 
+/// The most tokens a reply may take, sent with every request.
+pub const MAX_TOKENS: u32 = 64_000;
+
+/// Marker for tool input that wasn't valid JSON.
+pub const INVALID_INPUT_KEY: &str = "__invalid_json_input";
+
+/// A tool call whose arguments weren't JSON, kept as text so the model sees what it sent.
+pub fn invalid_input(raw: &str) -> Value {
+    serde_json::json!({ INVALID_INPUT_KEY: raw.chars().take(200).collect::<String>() })
+}
+
+/// Tool definitions sorted by name so the cached prefix stays identical between requests.
+pub fn sorted(mut tools: Vec<ToolDef>) -> Vec<ToolDef> {
+    tools.sort_by(|a, b| a.name.cmp(&b.name));
+    tools
+}
+
 /// A model that can take one turn. Implemented by the HTTP backends (and fakes in tests).
 pub trait ChatModel: Send {
     fn turn(&mut self, req: &TurnRequest<'_>, on_delta: &mut dyn FnMut(Delta), stop: &Stop) -> Result<TurnResult, ToolError>;
-    /// Model id, for display, journal and pricing.
+    /// Model id, for display and the journal.
     fn model(&self) -> String;
     /// The context window its server says it has loaded, when it says one (see [`crate::window`]).
     /// Asked on the agent's worker, never on the UI thread.

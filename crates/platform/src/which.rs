@@ -15,28 +15,16 @@ pub fn which_all(name: &str) -> Vec<PathBuf> {
 
 /// Folders, under the home folder and then system-wide, where coding agents, npm, Homebrew and
 /// other installers put command-line programs. OpenCode's installer uses `~/.opencode/bin`, or
-/// `~/bin` when there is one (#112). Grok Build's installer uses `~/.grok/bin`.
+/// `~/bin` when there is one (#112).
 #[cfg(unix)]
-const USUAL_HOME_DIRS: &[&str] =
-    &[".local/bin", ".claude/local", ".npm-global/bin", ".bun/bin", ".volta/bin", ".cargo/bin", ".opencode/bin", ".grok/bin", "bin"];
+const USUAL_HOME_DIRS: &[&str] = &[".local/bin", ".npm-global/bin", ".bun/bin", ".volta/bin", ".cargo/bin", ".opencode/bin", "bin"];
 #[cfg(unix)]
 const USUAL_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin"];
-// Claude Code's installer, npm (without a custom prefix), WinGet's portable packages (Claude
-// Code's WinGet install), bun, cargo, Hermes Agent's installer (`%LOCALAPPDATA%\hermes\bin`, #116),
-// Grok Build (`%USERPROFILE%\.grok\bin`) and the DeepSeek Harness desktop app, whose `dsh.cmd` is
-// on PATH only once its command is turned on (#2348). PATH may not have them yet in an app started
-// before the install.
+// npm (without a custom prefix), bun, cargo and OpenCode's installer. PATH may not have them yet
+// in an app started before the install.
 #[cfg(windows)]
-const USUAL_HOME_DIRS: &[&str] = &[
-    r".local\bin",
-    r"AppData\Roaming\npm",
-    r"AppData\Local\Microsoft\WinGet\Links",
-    r".bun\bin",
-    r".cargo\bin",
-    r"AppData\Local\hermes\bin",
-    r".grok\bin",
-    r"AppData\Local\Programs\DeepSeek Harness\resources\runtime\cli\bin",
-];
+const USUAL_HOME_DIRS: &[&str] =
+    &[r".local\bin", r"AppData\Roaming\npm", r"AppData\Local\Microsoft\WinGet\Links", r".bun\bin", r".cargo\bin", r".opencode\bin"];
 #[cfg(not(any(unix, windows)))]
 const USUAL_HOME_DIRS: &[&str] = &[];
 // WinGet's portable packages installed for every user (`--scope machine`), and Node.js's own
@@ -52,11 +40,10 @@ const HOME_VAR: &str = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
 /// shell's, and would miss a coding agent installed in `~/.local/bin`; on Windows an installer
 /// may not have added its folder to `PATH` at all.
 pub fn search_path() -> Option<OsString> {
-    let local_data = cfg!(windows).then(|| std::env::var_os("LOCALAPPDATA")).flatten().map(PathBuf::from);
     let path = std::env::var_os("PATH");
     #[cfg(windows)]
     let path = path.map(|p| expand_vars(&p, |name| std::env::var_os(name)));
-    with_usual_dirs(path, std::env::var_os(HOME_VAR).map(PathBuf::from), local_data)
+    with_usual_dirs(path, std::env::var_os(HOME_VAR).map(PathBuf::from))
 }
 
 /// `PATH` with its `%NAME%` references expanded. A PATH saved in the registry as plain text (not
@@ -273,18 +260,11 @@ fn npmrc_prefix(home: &Path) -> Option<PathBuf> {
     })
 }
 
-fn with_usual_dirs(path: Option<OsString>, home: Option<PathBuf>, local_data: Option<PathBuf>) -> Option<OsString> {
+fn with_usual_dirs(path: Option<OsString>, home: Option<PathBuf>) -> Option<OsString> {
     let mut dirs: Vec<PathBuf> = path.as_ref().map(|p| std::env::split_paths(p).collect()).unwrap_or_default();
     let before = dirs.len();
     let in_home = home.iter().flat_map(|h| USUAL_HOME_DIRS.iter().map(move |d| h.join(d)).chain(nvm_bins(h)).chain(npm_global_bin(h)));
-    // Antigravity's per-user installer may use a redirected LOCALAPPDATA directory, and its CLI
-    // (`agy.exe`) sits in `agy\bin` or straight in the `Antigravity` folder, depending on the
-    // installer's version (#62, #737). Only a file named `agy` matches, so the desktop app's own
-    // `Antigravity.exe` is never taken for the CLI.
-    let local_data =
-        local_data.filter(|p| !p.as_os_str().is_empty()).or_else(|| home.as_ref().filter(|_| cfg!(windows)).map(|h| h.join("AppData").join("Local")));
-    let antigravity = local_data.into_iter().flat_map(|p| [p.join("agy").join("bin"), p.join("Antigravity")]);
-    for d in in_home.chain(antigravity).chain(USUAL_DIRS.iter().map(PathBuf::from)) {
+    for d in in_home.chain(USUAL_DIRS.iter().map(PathBuf::from)) {
         if !dirs.contains(&d) {
             dirs.push(d);
         }
@@ -570,7 +550,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn nodes_install_folder_is_searched() {
-        let dirs: Vec<PathBuf> = std::env::split_paths(&with_usual_dirs(None, None, None).unwrap()).collect();
+        let dirs: Vec<PathBuf> = std::env::split_paths(&with_usual_dirs(None, None).unwrap()).collect();
         assert!(dirs.contains(&PathBuf::from(r"C:\Program Files\nodejs")), "{dirs:?}");
     }
 
@@ -579,14 +559,14 @@ mod tests {
     fn usual_dirs_come_after_path() {
         let home = PathBuf::from("/home/u");
         let path = std::env::join_paths([PathBuf::from("/usr/bin"), home.join(".local/bin")]).unwrap();
-        let dirs: Vec<PathBuf> = std::env::split_paths(&with_usual_dirs(Some(path), Some(home.clone()), None).unwrap()).collect();
-        assert_eq!(dirs[..3], [PathBuf::from("/usr/bin"), home.join(".local/bin"), home.join(".claude/local")]);
+        let dirs: Vec<PathBuf> = std::env::split_paths(&with_usual_dirs(Some(path), Some(home.clone())).unwrap()).collect();
+        assert_eq!(dirs[..3], [PathBuf::from("/usr/bin"), home.join(".local/bin"), home.join(".npm-global/bin")]);
         // (Plus npm's prefix where the environment sets one.)
         let npm = usize::from(npm_global_bin(&home).is_some());
         assert_eq!(dirs.len(), 1 + USUAL_HOME_DIRS.len() + USUAL_DIRS.len() + npm, "nothing twice");
         assert!(dirs.contains(&PathBuf::from("/opt/homebrew/bin")));
         // No PATH and no home folder: the system-wide folders still.
-        assert_eq!(with_usual_dirs(None, None, None), std::env::join_paths(USUAL_DIRS).ok());
+        assert_eq!(with_usual_dirs(None, None), std::env::join_paths(USUAL_DIRS).ok());
     }
 
     /// #112: agents npm installed under nvm, newest Node first, after the usual folders.
@@ -600,41 +580,26 @@ mod tests {
         let bins = nvm_bins(home.path());
         let node = home.path().join(".nvm/versions/node");
         assert_eq!(bins, [node.join("v20.10.0/bin"), node.join("v18.19.1/bin"), node.join("v9.11.2/bin")]);
-        let dirs: Vec<PathBuf> = std::env::split_paths(&with_usual_dirs(None, Some(home.path().to_path_buf()), None).unwrap()).collect();
+        let dirs: Vec<PathBuf> = std::env::split_paths(&with_usual_dirs(None, Some(home.path().to_path_buf())).unwrap()).collect();
         assert!(dirs.contains(&home.path().join(".opencode/bin")));
-        assert!(dirs.contains(&home.path().join(".grok/bin")));
         let at = |p: &Path| dirs.iter().position(|d| d == p).unwrap();
         assert!(at(&home.path().join(".cargo/bin")) < at(&bins[0]) && at(&bins[2]) < at(Path::new("/usr/local/bin")));
         assert!(nvm_bins(Path::new("/nowhere")).is_empty());
     }
 
-    /// Grok Build installs `grok` in `~/.grok/bin`, which a Dock-launched app does not have on PATH.
+    /// OpenCode installs in `~/.opencode/bin`, which a Dock-launched app does not have on PATH.
     #[cfg(unix)]
     #[test]
-    fn grok_in_its_home_bin_is_found() {
+    fn opencode_in_its_home_bin_is_found() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
-        let bin = home.join(".grok/bin");
+        let bin = home.join(".opencode/bin");
         std::fs::create_dir_all(&bin).unwrap();
-        let program = bin.join("grok");
+        let program = bin.join("opencode");
         std::fs::write(&program, b"#!/bin/sh\n").unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(which_in("grok", with_usual_dirs(None, Some(home), None)).as_slice(), std::slice::from_ref(&program));
-    }
-
-    /// #116: Hermes Agent's Windows installer puts `hermes.exe` in `%LOCALAPPDATA%\hermes\bin` and
-    /// adds that to the user's PATH, which an app started before the install (or by a launcher)
-    /// doesn't have, so Settings found no Hermes.
-    #[cfg(windows)]
-    #[test]
-    fn hermes_agents_windows_folder_is_searched() {
-        let home = tempfile::tempdir().unwrap();
-        let bin = home.path().join(r"AppData\Local\hermes\bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(bin.join("hermes.exe"), "").unwrap();
-        let path = with_usual_dirs(None, Some(home.path().to_path_buf()), None);
-        assert_eq!(which_in("hermes", path), [bin.join("hermes.exe")]);
+        assert_eq!(which_in("opencode", with_usual_dirs(None, Some(home))).as_slice(), std::slice::from_ref(&program));
     }
 
     /// #132: npm's own prefix setting says where it put the agents it installed.
@@ -653,59 +618,9 @@ mod tests {
         if std::env::var_os("NPM_CONFIG_PREFIX").is_none() && std::env::var_os("npm_config_prefix").is_none() {
             std::fs::write(&rc, "prefix=~/.npm-packages\n").unwrap();
             let bin = if cfg!(windows) { home.path().join(".npm-packages") } else { home.path().join(".npm-packages").join("bin") };
-            let dirs: Vec<PathBuf> = std::env::split_paths(&with_usual_dirs(None, Some(home.path().to_path_buf()), None).unwrap()).collect();
+            let dirs: Vec<PathBuf> = std::env::split_paths(&with_usual_dirs(None, Some(home.path().to_path_buf())).unwrap()).collect();
             assert!(dirs.contains(&bin), "{dirs:?}");
         }
-    }
-
-    #[test]
-    fn antigravity_is_found_in_redirected_local_app_data() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("profile");
-        let local_data = dir.path().join("redirected-local-data");
-        let bin = local_data.join("agy").join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        let program = bin.join(if cfg!(windows) { "agy.exe" } else { "agy" });
-        std::fs::write(&program, b"fixture").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let path = with_usual_dirs(None, Some(home.clone()), Some(local_data.clone()));
-        assert_eq!(which_in("agy", path.clone()).as_slice(), std::slice::from_ref(&program));
-        let dirs: Vec<_> = std::env::split_paths(path.as_ref().unwrap()).collect();
-        assert!(!dirs.contains(&home.join("AppData").join("Local").join("agy").join("bin")));
-        // A folder already in PATH retains its position and is not added again.
-        let explicit = std::env::join_paths([&bin]).unwrap();
-        let path = with_usual_dirs(Some(explicit), Some(home), Some(local_data)).unwrap();
-        let dirs: Vec<_> = std::env::split_paths(&path).collect();
-        assert_eq!(dirs.first(), Some(&bin));
-        assert_eq!(dirs.iter().filter(|d| *d == &bin).count(), 1);
-        assert_eq!(which_in("agy", Some(path)), [program]);
-    }
-
-    /// #737: the Antigravity installer may put `agy.exe` straight in the `Antigravity` folder, and
-    /// that folder's desktop app (`Antigravity.exe`) must not be taken for the CLI.
-    #[test]
-    fn antigravity_cli_next_to_its_folder_is_found_but_not_the_desktop_app() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("profile");
-        let local_data = dir.path().join("local");
-        let folder = local_data.join("Antigravity");
-        std::fs::create_dir_all(&folder).unwrap();
-        let app = folder.join("Antigravity.exe");
-        std::fs::write(&app, b"desktop").unwrap();
-        let path = with_usual_dirs(None, Some(home.clone()), Some(local_data.clone()));
-        assert!(which_in("agy", path.clone()).is_empty(), "no CLI yet");
-        let program = folder.join(if cfg!(windows) { "agy.exe" } else { "agy" });
-        std::fs::write(&program, b"cli").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        assert_eq!(which_in("agy", path.clone()).as_slice(), std::slice::from_ref(&program));
     }
 
     #[cfg(windows)]
@@ -713,19 +628,16 @@ mod tests {
     fn usual_windows_dirs_come_after_path() {
         let home = PathBuf::from(r"C:\Users\u");
         let path = OsString::from(r"C:\Windows;C:\Users\u\.local\bin");
-        let dirs: Vec<PathBuf> = std::env::split_paths(&with_usual_dirs(Some(path), Some(home.clone()), None).unwrap()).collect();
+        let dirs: Vec<PathBuf> = std::env::split_paths(&with_usual_dirs(Some(path), Some(home.clone())).unwrap()).collect();
         assert_eq!(dirs[..3], [PathBuf::from(r"C:\Windows"), home.join(r".local\bin"), home.join(r"AppData\Roaming\npm")]);
-        // PATH's two less `.local\bin`, which is a usual one too; Antigravity's two folders (plus
-        // npm's prefix where the environment sets one, and nvm for Windows' versions where
-        // `NVM_HOME` names them).
+        // PATH's two less `.local\bin`, which is a usual one too (plus npm's prefix where the
+        // environment sets one, and nvm for Windows' versions where `NVM_HOME` names them).
         let npm = usize::from(npm_global_bin(&home).is_some());
         let nvm = nvm_bins(&home).len();
-        assert_eq!(dirs.len(), 1 + USUAL_HOME_DIRS.len() + 2 + USUAL_DIRS.len() + npm + nvm, "nothing twice");
-        assert!(dirs.contains(&home.join("AppData").join("Local").join("agy").join("bin")));
-        assert!(dirs.contains(&home.join("AppData").join("Local").join("Antigravity")));
-        // Each way Claude Code installs on Windows: native, npm, WinGet (per user and machine-wide).
+        assert_eq!(dirs.len(), 1 + USUAL_HOME_DIRS.len() + USUAL_DIRS.len() + npm + nvm, "nothing twice");
+        // An npm install and a WinGet portable install (per user and machine-wide).
         assert!(dirs.contains(&home.join(r"AppData\Local\Microsoft\WinGet\Links")));
-        assert!(dirs.contains(&home.join(r".grok\bin")));
+        assert!(dirs.contains(&home.join(r".opencode\bin")));
         assert!(dirs.contains(&PathBuf::from(r"C:\Program Files\WinGet\Links")));
     }
 

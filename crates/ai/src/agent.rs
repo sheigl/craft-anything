@@ -3,11 +3,9 @@
 //! Everything here runs on a background worker thread owned by [`ApiConversation`]; the UI only
 //! ever calls the non-blocking [`Conversation`] methods.
 
-use crate::anthropic::INVALID_INPUT_KEY;
 use crate::config::ToolList;
 use crate::context;
-use crate::model::{Block, ChatModel, Delta, Effort, Msg, Speaker, Stop, StopReason, ToolDef, TurnRequest, Usage};
-use crate::price::{self, Meter};
+use crate::model::{Block, ChatModel, Delta, Effort, INVALID_INPUT_KEY, Msg, Speaker, Stop, StopReason, ToolDef, TurnRequest, Usage};
 use crate::prompt;
 use crate::{AgentEvent, Conversation, TurnFailure};
 use craft_anything_engine::{CallOptions, Caller, CancelToken, Consent, Engine, Registry, ToolOutput, Toolset};
@@ -263,7 +261,6 @@ pub struct ModelSlot {
 /// Settings for one conversation.
 pub struct LoopConfig {
     pub beginner: bool,
-    pub prices: BTreeMap<String, crate::config::Price>,
     /// Keep the conversation in this file after every step, and continue it when it's there in
     /// this same mode.
     pub transcript: Option<std::path::PathBuf>,
@@ -289,7 +286,7 @@ pub struct LoopConfig {
 impl Default for LoopConfig {
     /// Deep, so a conversation started without an explicit mode keeps the old, safe behavior.
     fn default() -> Self {
-        Self { beginner: false, prices: BTreeMap::new(), transcript: None, deep: true, context_tokens: 0, lean_for_local: false, logs: None, notes: None }
+        Self { beginner: false, transcript: None, deep: true, context_tokens: 0, lean_for_local: false, logs: None, notes: None }
     }
 }
 
@@ -396,7 +393,6 @@ pub struct AgentLoop {
     waiters: Waiters,
     stop: Stop,
     cancel: Arc<Mutex<CancelToken>>,
-    pub meter: Meter,
     /// The last turn's real input size (tokens), 0 before the first or after making room.
     last_input: u64,
     /// Estimated history size sent with that turn, before its reply and tool results were added.
@@ -488,7 +484,7 @@ impl AgentLoop {
             description: "Enable a toolset so its tools become available from the next step on. Use list_toolsets to see the ids.".into(),
             schema: json!({"type": "object", "properties": {"toolset": {"type": "string", "enum": self.host.toolsets().iter().map(|t| t.id()).collect::<Vec<_>>()}}, "required": ["toolset"]}),
         });
-        crate::anthropic::sorted(tools)
+        crate::model::sorted(tools)
     }
 
     /// Handle one user message to completion.
@@ -510,7 +506,6 @@ impl AgentLoop {
         }
         let max_turns = self.chain.get(self.current).map(|s| s.max_turns).unwrap_or(DEFAULT_MAX_TURNS).max(1);
         let mut msg_usage = Usage::default();
-        let mut msg_cost: Option<f64> = Some(0.0);
         let mut turns = 0u32;
         self.failed_builds = 0;
         loop {
@@ -529,26 +524,20 @@ impl AgentLoop {
             turns += 1;
             // Ask the server for its window before choosing the tools, so Auto chooses from it.
             self.ask_window();
-            let Some(result) = self.one_turn(&mut msg_usage, &mut msg_cost) else { break };
+            let Some(result) = self.one_turn(&mut msg_usage) else { break };
             self.last_input = result.usage.input_tokens + result.usage.cache_read_tokens + result.usage.cache_write_tokens;
             self.last_history_estimate = context::estimate_tokens(&self.history).max(1);
-            let (slot_name, local, model_id) = match self.chain.get(self.current) {
-                Some(s) => (s.name.clone(), s.local, result.model.clone()),
+            let (slot_name, model_id) = match self.chain.get(self.current) {
+                Some(s) => (s.name.clone(), result.model.clone()),
                 None => break,
             };
-            let cost = price::cost(&model_id, &result.usage, &self.cfg.prices, local);
-            self.meter.add(result.usage, cost);
             msg_usage.add(result.usage);
-            msg_cost = match (msg_cost, cost) {
-                (Some(a), Some(b)) => Some(a + b),
-                _ => None,
-            };
             self.host.journal(
                 "model_turn",
                 json!({
                     "backend": slot_name, "model": model_id, "input_tokens": result.usage.input_tokens,
                     "output_tokens": result.usage.output_tokens, "cache_read_tokens": result.usage.cache_read_tokens,
-                    "cache_write_tokens": result.usage.cache_write_tokens, "cost_usd": cost, "stop_reason": result.stop.as_str(),
+                    "cache_write_tokens": result.usage.cache_write_tokens, "stop_reason": result.stop.as_str(),
                     "effort": self.effort().as_str(),
                 }),
             );
@@ -625,8 +614,6 @@ impl AgentLoop {
             input_tokens: msg_usage.input_tokens.saturating_add(msg_usage.cache_read_tokens).saturating_add(msg_usage.cache_write_tokens),
             output_tokens: msg_usage.output_tokens,
             tokens_unknown: false,
-            cost_usd: msg_cost,
-            cost_is_estimate: false,
         });
     }
 
@@ -682,7 +669,7 @@ impl AgentLoop {
     /// Make room when the conversation has outgrown its budget: trim old tool results first; when
     /// that isn't enough, replace the oldest part with a summary the model writes. Return the
     /// successful summary call's usage so the message and build account for it too.
-    fn fit_context(&mut self, system: &str, tools: &[ToolDef]) -> Option<(Usage, Option<f64>)> {
+    fn fit_context(&mut self, system: &str, tools: &[ToolDef]) -> Option<Usage> {
         let budget = self.context_budget();
         let estimate = context::estimate_tokens(&self.history).max(1);
         // Without a reported count (a local server often sends none), the system prompt and tool
@@ -714,7 +701,7 @@ impl AgentLoop {
         let cut = context::cut_point(&self.history)?;
         self.emit(AgentEvent::Status { text: "Making room: summarising the earlier work…".into() });
         let messages = context::with_summary_request(&self.history[..cut]);
-        let req = TurnRequest { system, messages: &messages, tools: &[], effort: Effort::Low, max_tokens: crate::anthropic::MAX_TOKENS };
+        let req = TurnRequest { system, messages: &messages, tools: &[], effort: Effort::Low, max_tokens: crate::model::MAX_TOKENS };
         let (stop, events) = (self.stop.clone(), self.events.clone());
         let say = &mut |d| {
             if let Delta::Status(text) = d {
@@ -725,17 +712,14 @@ impl AgentLoop {
         let mut accounted = None;
         let text = match summary {
             Some(Ok(r)) => {
-                let local = self.chain.get(self.current).is_some_and(|s| s.local);
                 let backend = self.chain.get(self.current).map(|s| s.name.as_str()).unwrap_or_default();
-                let cost = price::cost(&r.model, &r.usage, &self.cfg.prices, local);
-                self.meter.add(r.usage, cost);
-                accounted = Some((r.usage, cost));
+                accounted = Some(r.usage);
                 self.host.journal(
                     "model_turn",
                     json!({
                         "backend": backend, "model": r.model, "input_tokens": r.usage.input_tokens,
                         "output_tokens": r.usage.output_tokens, "cache_read_tokens": r.usage.cache_read_tokens,
-                        "cache_write_tokens": r.usage.cache_write_tokens, "cost_usd": cost, "stop_reason": r.stop.as_str(),
+                        "cache_write_tokens": r.usage.cache_write_tokens, "stop_reason": r.stop.as_str(),
                         "effort": Effort::Low.as_str(), "purpose": "context_summary",
                     }),
                 );
@@ -772,7 +756,7 @@ impl AgentLoop {
     }
 
     /// One model call, falling back along the chain when a backend fails before producing output.
-    fn one_turn(&mut self, msg_usage: &mut Usage, msg_cost: &mut Option<f64>) -> Option<crate::model::TurnResult> {
+    fn one_turn(&mut self, msg_usage: &mut Usage) -> Option<crate::model::TurnResult> {
         // Chain positions already fitted to a window their server reported: each is asked once more.
         let mut refitted = BTreeSet::new();
         loop {
@@ -782,17 +766,13 @@ impl AgentLoop {
             let (system, tools) = (system.as_str(), tools.as_slice());
             // A fallback can have a smaller window than the backend that just failed (its server
             // is asked when it takes over).
-            if let Some((usage, cost)) = self.fit_context(system, tools) {
+            if let Some(usage) = self.fit_context(system, tools) {
                 msg_usage.add(usage);
-                *msg_cost = match (*msg_cost, cost) {
-                    (Some(a), Some(b)) => Some(a + b),
-                    _ => None,
-                };
             }
             let events = self.events.clone();
             let mut produced = false;
             let stop = self.stop.clone();
-            let req = TurnRequest { system, messages: &self.history, tools, effort: self.effort(), max_tokens: crate::anthropic::MAX_TOKENS };
+            let req = TurnRequest { system, messages: &self.history, tools, effort: self.effort(), max_tokens: crate::model::MAX_TOKENS };
             let slot = self.chain.get_mut(self.current)?;
             let r = slot.model.turn(
                 &req,
@@ -837,12 +817,8 @@ impl AgentLoop {
                             self.last_history_estimate = before;
                         }
                         self.emit(AgentEvent::Status { text: format!("{name} has room for {window} tokens; making room…") });
-                        if let Some((usage, cost)) = self.fit_context(&system, &tools) {
+                        if let Some(usage) = self.fit_context(&system, &tools) {
                             msg_usage.add(usage);
-                            *msg_cost = match (*msg_cost, cost) {
-                                (Some(a), Some(b)) => Some(a + b),
-                                _ => None,
-                            };
                         }
                         // The same request would be refused the same way: ask again only when it changed.
                         if switched || context::estimate_tokens(&self.history) < before {
@@ -1037,7 +1013,7 @@ impl ApiConversation {
             waiters: waiters.clone(),
             stop: stop.clone(),
             cancel: cancel.clone(),
-            meter: Meter::default(),
+
             last_input: 0,
             last_history_estimate: 0,
             failure: failure.clone(),
@@ -1406,8 +1382,6 @@ pub(crate) mod tests {
             assert!(j.iter().any(|(k, _)| k == kind));
         }
         assert!(matches!(events.last(), Some(AgentEvent::TurnDone { input_tokens: 60, .. })));
-        // cost known for the priced model id
-        assert!(matches!(events.last(), Some(AgentEvent::TurnDone { cost_usd: Some(_), .. })));
     }
 
     /// #399: a model that never gets its code to compile kept going for 400 steps and 9.4M tokens.
@@ -1519,15 +1493,7 @@ pub(crate) mod tests {
         let slot =
             ModelSlot { name: "Fake".into(), model: Box::new(script), local: false, effort: None, max_turns: 10, context_tokens: 0, tools: Default::default() };
         // Ordinary turns report 10 input tokens, over this budget, so room is made before the third.
-        let cfg = || LoopConfig {
-            transcript: Some(path.clone()),
-            context_tokens: 5,
-            prices: BTreeMap::from([(
-                "claude-opus-5-5".into(),
-                crate::config::Price { input_per_mtok: 1.0, output_per_mtok: 2.0, cache_read_per_mtok: Some(0.25), cache_write_per_mtok: Some(0.5) },
-            )]),
-            ..LoopConfig::default()
-        };
+        let cfg = || LoopConfig { transcript: Some(path.clone()), context_tokens: 5, ..LoopConfig::default() };
         let mut c = ApiConversation::start(host.clone(), vec![slot], cfg()).unwrap();
         assert!(!c.resumed());
         c.send("Build it");
@@ -1542,7 +1508,7 @@ pub(crate) mod tests {
         }
         assert!(
             // Cached tokens count as input (R5.4: Ollama 0.40 reports them, and usage.json left them out).
-            matches!(events.last(), Some(AgentEvent::TurnDone { input_tokens: 70, output_tokens: 19, cost_usd: Some(cost), .. }) if (cost - 0.00010125).abs() < 1e-12),
+            matches!(events.last(), Some(AgentEvent::TurnDone { input_tokens: 70, output_tokens: 19, .. })),
             "{events:?}"
         );
         {
@@ -1556,7 +1522,6 @@ pub(crate) mod tests {
             assert_eq!(summary["cache_read_tokens"], 7);
             assert_eq!(summary["cache_write_tokens"], 3);
             assert_eq!(summary["effort"], "low");
-            assert!((turns.iter().map(|entry| entry["cost_usd"].as_f64().unwrap()).sum::<f64>() - 0.00010125).abs() < 1e-12);
         }
         // A new conversation with the same file continues it.
         let seen2 = Arc::new(Mutex::new(Vec::new()));
@@ -1572,9 +1537,10 @@ pub(crate) mod tests {
         assert!(crate::context::load(&path, true).unwrap().last().unwrap().text().contains("blue now"), "kept after every message");
     }
 
+    /// #1813: a summary call's tokens join the turn's total; a summary that fails adds none.
     #[test]
-    fn summary_accounting_keeps_unknown_prices_and_failed_calls_distinct() {
-        for (local, failed) in [(false, false), (true, false), (false, true)] {
+    fn summary_tokens_join_the_turn_total_and_a_failed_summary_adds_none() {
+        for failed in [false, true] {
             let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
             let seen = Arc::new(Mutex::new(Vec::new()));
             let look = |id: &str| turn(vec![Block::ToolUse { id: id.into(), name: "look".into(), input: json!({}) }], StopReason::ToolUse);
@@ -1582,28 +1548,28 @@ pub(crate) mod tests {
                 Err(ToolError::internal("summary unavailable"))
             } else {
                 let mut result = turn(vec![Block::Text { text: String::new() }], StopReason::EndTurn).unwrap();
-                result.model = "unpriced-fixture-model".into();
+                result.model = "fixture-summary-model".into();
                 Ok(result)
             };
             let script = Scripted {
                 turns: VecDeque::from([look("a"), look("b"), summary, turn(vec![Block::Text { text: "done".into() }], StopReason::EndTurn)]),
                 seen: seen.clone(),
             };
-            let slot =
-                ModelSlot { name: "Fake".into(), model: Box::new(script), local, effort: None, max_turns: 10, context_tokens: 0, tools: Default::default() };
+            let slot = ModelSlot {
+                name: "Fake".into(),
+                model: Box::new(script),
+                local: true,
+                effort: None,
+                max_turns: 10,
+                context_tokens: 0,
+                tools: Default::default(),
+            };
             let mut c = ApiConversation::start(host.clone(), vec![slot], LoopConfig { context_tokens: 5, ..LoopConfig::default() }).unwrap();
             c.send("Build it");
             let events = drain_until_done(&mut c, |_, _| {});
             assert_eq!(seen.lock().unwrap().len(), 4, "the summary was attempted");
-            let Some(AgentEvent::TurnDone { input_tokens, output_tokens, cost_usd, .. }) = events.last() else { panic!("{events:?}") };
+            let Some(AgentEvent::TurnDone { input_tokens, output_tokens, .. }) = events.last() else { panic!("{events:?}") };
             assert_eq!((*input_tokens, *output_tokens), if failed { (30, 15) } else { (40, 20) });
-            if local {
-                assert_eq!(*cost_usd, Some(0.0));
-            } else if failed {
-                assert!(cost_usd.is_some(), "a failed call supplies no usage or unknown price");
-            } else {
-                assert_eq!(*cost_usd, None, "the successful summary's unknown price makes the total unknown");
-            }
             let journal = host.journal.lock().unwrap();
             assert_eq!(journal.iter().filter(|(kind, _)| kind == "model_turn").count(), if failed { 3 } else { 4 });
         }
@@ -1683,7 +1649,7 @@ pub(crate) mod tests {
             waiters: Arc::default(),
             stop: Stop::default(),
             cancel: Arc::new(Mutex::new(CancelToken::default())),
-            meter: Meter::default(),
+
             last_input: 0,
             last_history_estimate: 0,
             failure: Arc::default(),
@@ -1742,7 +1708,7 @@ pub(crate) mod tests {
             waiters: Arc::default(),
             stop: Stop::default(),
             cancel: Arc::new(Mutex::new(CancelToken::default())),
-            meter: Meter::default(),
+
             last_input: 0,
             last_history_estimate: 0,
             failure: Arc::default(),

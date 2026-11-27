@@ -155,59 +155,6 @@ fn a_game_is_built_with_its_engine_and_a_missing_engine_is_got_first() {
     assert!(h.state().projects.iter().all(|p| p.manifest.request != "Recreate this game"), "nothing started yet");
 }
 
-/// Whether the fal.ai key is set up, as the app keeps it.
-fn fal_key(stored: bool) -> std::collections::BTreeMap<String, bool> {
-    [(craft_anything_engines::assets::fal::ID.to_string(), stored)].into()
-}
-
-#[test]
-fn turning_on_generated_assets_without_a_fal_key_asks_for_one() {
-    use craft_anything_engine::workspace::TargetRef;
-    use craft_anything_engines::game::{Builder, Installed, Inventory};
-    use craft_anything_ui_egui::state::Modal;
-    let d = tempfile::tempdir().unwrap();
-    let game = d.path().join("game");
-    std::fs::create_dir_all(&game).unwrap();
-    let mut h = harness_sized(egui::vec2(1280.0, 1000.0), move || {
-        let mut a = demo::app(demo::engine(Mode::Beginner, true));
-        demo::fill_projects(&mut a);
-        a.state.make.target = TargetRef::Local { path: game };
-        a.state.make.game = true;
-        a.state.make.request = "Recreate this game".into();
-        a.state.make.builder = Some(Builder::Unity);
-        a.game_engines = Some(Inventory {
-            engines: vec![Installed { builder: Builder::Unity, version: "6000.0.23f1".into(), program: "Unity.exe".into() }],
-            ..Default::default()
-        });
-        a.asset_keys = Some(fal_key(false));
-        a
-    });
-    h.run_steps(3);
-    assert!(!h.state().state.make.generate_assets, "off until the person turns it on");
-    h.get_by_label("Generate custom pictures and models").click();
-    h.run_steps(3);
-    assert!(h.state().state.make.generate_assets);
-    assert_eq!(h.state().state.modal, Some(Modal::Assets), "no key yet, so it's asked for");
-    h.get_by_label("Your fal.ai key");
-    h.get_by_label("fal.ai key");
-    h.get_by_label("Not now").click();
-    h.run_steps(3);
-    assert_eq!(h.state().state.modal, None);
-    assert!(!h.state().state.make.generate_assets, "without a key it goes back off");
-    // The switch says what it costs and what happens without it, in either mode.
-    for deep in [true, false] {
-        h.state_mut().settings.deep_mode = deep;
-        h.run_steps(2);
-        h.get_by_label_contains("Off, the game is built without them.");
-        assert!(h.query_by_label_contains("original game").is_none());
-    }
-    // With a key, turning it on asks nothing.
-    h.state_mut().asset_keys = Some(fal_key(true));
-    h.get_by_label("Generate custom pictures and models").click();
-    h.run_steps(3);
-    assert!(h.state().state.make.generate_assets && h.state().state.modal.is_none());
-}
-
 #[test]
 fn ghidra_is_looked_up_once_and_again_only_when_asked() {
     let d = tempfile::tempdir().unwrap();
@@ -254,7 +201,6 @@ fn deep_mode_without_ghidra_asks_to_get_it_before_using_it() {
             engines: vec![Installed { builder: Builder::Unity, version: "6000.0.23f1".into(), program: "Unity.exe".into() }],
             ..Default::default()
         });
-        a.asset_keys = Some(fal_key(true));
         a
     });
     h.run_steps(3);
@@ -331,38 +277,6 @@ fn a_long_prompt_wraps_inside_the_window_in_the_project_and_the_chat() {
         assert!(short.width() < 160.0 && short.right() <= width, "a short message keeps a small bubble ({short:?}, chat: {in_chat})");
     }
 }
-
-#[test]
-fn a_game_project_shows_its_asset_spending_and_can_raise_the_budget() {
-    use craft_anything_engine::workspace::{AssetRecord, TargetRef, Workspace};
-    let d = tempfile::tempdir().unwrap();
-    let mut ws = Workspace::create(d.path(), "Snake", "A snake game", TargetRef::None).unwrap();
-    ws.manifest.stack = "Unity".into();
-    ws.save().unwrap();
-    ws.record_asset(AssetRecord { file: "Assets/Generated/crate.glb".into(), kind: "model".into(), prompt: "a crate".into(), cost_usd: 0.51, at_ms: 0 })
-        .unwrap();
-    let root = ws.root.clone();
-    let mut h = harness(move || {
-        let mut a = demo::app(demo::engine(Mode::Beginner, true));
-        a.asset_keys = Some(fal_key(true));
-        a.open_workspace(ws);
-        a
-    });
-    assert!(wait(&mut h, |a| a.facts.assets.0 == 1));
-    h.get_by_label("1 · $0.51 of $5.00");
-    // Generated assets are the person's choice, saved with the project through project_assets_allow.
-    h.get_by_label("Generate custom pictures and models").click();
-    assert!(wait(&mut h, |a| a.workspace.as_ref().is_some_and(|w| w.manifest.generate_assets)));
-    assert!(Workspace::open(&root).unwrap().manifest.generate_assets);
-    assert!(h.state().state.modal.is_none(), "a key is set up");
-    // Through the project_assets_budget tool, by the default budget from Settings.
-    h.get_by_label("Raise the budget by $5.00").click();
-    assert!(wait(&mut h, |a| a.workspace.as_ref().is_some_and(|w| w.manifest.asset_budget_usd == 10.0)));
-    assert_eq!(Workspace::open(&root).unwrap().manifest.asset_budget_usd, 10.0);
-    h.run_steps(2);
-    h.get_by_label("1 · $0.51 of $10.00");
-}
-
 #[test]
 fn an_engine_download_shows_in_the_title_bar_on_every_screen() {
     use craft_anything_engines::game::Builder;
@@ -993,12 +907,11 @@ fn a_question_the_builder_cannot_answer_is_refused_before_it_is_sent() {
     use craft_anything_engine::workspace::{TargetRef, Workspace};
     let d = tempfile::tempdir().unwrap();
     let mut ws = Workspace::create(d.path(), "Snake", "A snake game", TargetRef::None).unwrap();
-    ws.manifest.builder = Some("Codex".into());
+    ws.manifest.builder = Some("Build Agent".into());
     let root = ws.root.clone();
     let mut h = harness(move || {
         let mut a = demo::app(demo::engine(Mode::Beginner, true));
-        a.backends =
-            vec![BackendConfig { name: "Codex".into(), kind: BackendKind::AgentCli, model: "codex".into(), base_url: None, ssh_host: None, enabled: true }];
+        a.backends = vec![BackendConfig { name: "Build Agent".into(), kind: BackendKind::AgentCli, model: "my-agent".into(), base_url: None, enabled: true }];
         a.workspace = Some(ws);
         a.state.screen = Screen::Project;
         a
@@ -1008,7 +921,7 @@ fn a_question_the_builder_cannot_answer_is_refused_before_it_is_sent() {
     h.run_steps(1);
     h.get_by_label("Send (Enter)").click();
     h.run_steps(2);
-    assert!(h.state().state.toasts.iter().any(|(t, err)| *err && t.starts_with("Codex can't be kept to only reading")), "{:?}", h.state().state.toasts);
+    assert!(h.state().state.toasts.iter().any(|(t, err)| *err && t.starts_with("Build Agent can't be kept to only reading")), "{:?}", h.state().state.toasts);
     assert_eq!(h.state().state.project_input, "/btw where are the latest files", "it stays in the box");
     assert!(h.state().asked.get(&root).is_none_or(Vec::is_empty), "nothing was asked");
 }
@@ -1020,7 +933,7 @@ fn a_long_answer_scrolls_with_the_conversation_and_comes_back_after_a_restart() 
     let d = tempfile::tempdir().unwrap();
     let ws = Workspace::create(d.path(), "Snake", "A snake game", TargetRef::None).unwrap();
     let long = (0..120).map(|n| format!("Line {n} of a long answer.")).collect::<Vec<_>>().join("\n\n");
-    questions::add(&ws, AskedQuestion::new("how does it all work".into(), long, true, "Claude".into(), None, 0)).unwrap();
+    questions::add(&ws, AskedQuestion::new("how does it all work".into(), long, true, "OpenCode".into(), 0)).unwrap();
     let mut h = harness(move || {
         let mut a = demo::app(demo::engine(Mode::Beginner, true));
         a.state.screen = Screen::Home;
@@ -1382,10 +1295,9 @@ fn asking_an_ai_that_is_turned_off_says_so_instead_of_looking_alone() {
                 kind: BackendKind::OpenaiCompatible,
                 model: "m".into(),
                 base_url: Some("http://127.0.0.1:9/v1".into()),
-                ssh_host: None,
                 enabled,
             };
-            a.hub.add_backend(config, None).unwrap();
+            a.hub.add_backend(config).unwrap();
         }
         a.state.backend = Some("Off".into());
         a.state.screen = Screen::Ask;
@@ -1410,17 +1322,13 @@ fn disabled_chat_app(mode: Mode) -> CraftApp {
     demo::deep(&mut app);
     for (name, enabled) in [("Chat off", false), ("Chat ready", true), ("Other off", false)] {
         app.hub
-            .add_backend(
-                BackendConfig {
-                    name: name.into(),
-                    kind: BackendKind::OpenaiCompatible,
-                    model: "example-model".into(),
-                    base_url: Some("http://127.0.0.1:9/v1".into()),
-                    ssh_host: None,
-                    enabled,
-                },
-                None,
-            )
+            .add_backend(BackendConfig {
+                name: name.into(),
+                kind: BackendKind::OpenaiCompatible,
+                model: "example-model".into(),
+                base_url: Some("http://127.0.0.1:9/v1".into()),
+                enabled,
+            })
             .unwrap();
     }
     app.backends = app.hub.backends();
@@ -1807,7 +1715,7 @@ fn an_ais_model_is_changed_in_settings() {
     let url = model_server();
     let mut h = harness(move || {
         let mut a = demo::app(demo::engine(Mode::Experienced, true));
-        a.hub.add_server("Box", &url, Some("nomic-embed-text"), None).unwrap();
+        a.hub.add_server("Box", &url, Some("nomic-embed-text")).unwrap();
         a.state.settings_open = true;
         a.state.settings_tab = craft_anything_ui_egui::state::SettingsTab::Ai;
         a
@@ -1834,17 +1742,7 @@ fn an_api_backends_request_rate_is_set_in_settings() {
     let mut h = harness(|| {
         let mut app = demo::app(demo::engine(Mode::Experienced, true));
         app.hub
-            .add_backend(
-                BackendConfig {
-                    name: "Local model".into(),
-                    kind: BackendKind::OpenaiCompatible,
-                    model: "test".into(),
-                    base_url: None,
-                    ssh_host: None,
-                    enabled: true,
-                },
-                None,
-            )
+            .add_backend(BackendConfig { name: "Local model".into(), kind: BackendKind::OpenaiCompatible, model: "test".into(), base_url: None, enabled: true })
             .unwrap();
         app.state.settings_open = true;
         app.state.settings_tab = craft_anything_ui_egui::state::SettingsTab::Ai;
@@ -1866,17 +1764,7 @@ fn an_api_backends_tool_list_is_chosen_in_settings() {
     let mut h = harness(|| {
         let mut app = demo::app(demo::engine(Mode::Experienced, true));
         app.hub
-            .add_backend(
-                BackendConfig {
-                    name: "Local model".into(),
-                    kind: BackendKind::OpenaiCompatible,
-                    model: "test".into(),
-                    base_url: None,
-                    ssh_host: None,
-                    enabled: true,
-                },
-                None,
-            )
+            .add_backend(BackendConfig { name: "Local model".into(), kind: BackendKind::OpenaiCompatible, model: "test".into(), base_url: None, enabled: true })
             .unwrap();
         app.state.settings_open = true;
         app.state.settings_tab = craft_anything_ui_egui::state::SettingsTab::Ai;
@@ -1985,9 +1873,8 @@ fn an_agent_apps_program_is_set_in_settings() {
     use craft_anything_ai::{BackendConfig, BackendKind};
     let mut h = harness(|| {
         let a = demo::app(demo::engine(Mode::Experienced, true));
-        let cfg =
-            BackendConfig { name: "OpenCode".into(), kind: BackendKind::AgentCli, model: "opencode".into(), base_url: None, ssh_host: None, enabled: true };
-        a.hub.add_backend(cfg, None).unwrap();
+        let cfg = BackendConfig { name: "OpenCode".into(), kind: BackendKind::AgentCli, model: "opencode".into(), base_url: None, enabled: true };
+        a.hub.add_backend(cfg).unwrap();
         a
     });
     h.state_mut().refresh_backends();
@@ -2015,8 +1902,8 @@ fn a_saved_program_that_is_gone_is_said_in_settings() {
     let mut h = harness(move || {
         let a = demo::app(demo::engine(Mode::Experienced, true));
         // cargo stands in for the agent's usual program: it's there wherever these tests run.
-        let config = BackendConfig { name: "Moved".into(), kind: BackendKind::AgentCli, model: "cargo".into(), base_url: None, ssh_host: None, enabled: true };
-        a.hub.add_backend_with(BackendEntry { config, options: BackendOptions { command: Some(gone), ..Default::default() } }, None).unwrap();
+        let config = BackendConfig { name: "Moved".into(), kind: BackendKind::AgentCli, model: "cargo".into(), base_url: None, enabled: true };
+        a.hub.add_backend_with(BackendEntry { config, options: BackendOptions { command: Some(gone), ..Default::default() } }).unwrap();
         a
     });
     h.state_mut().refresh_backends();
@@ -2026,39 +1913,6 @@ fn a_saved_program_that_is_gone_is_said_in_settings() {
     h.run_steps(3);
     h.get_by_label("It isn't there any more, so cargo runs in its place.");
     assert!(h.query_by_label("Use it").is_none(), "a name on PATH isn't a file to save");
-}
-
-/// Claude Code's effort is chosen in Settings → AI, from every level Claude offers.
-#[test]
-fn a_claude_ais_effort_is_set_in_settings() {
-    use craft_anything_ai::{BackendConfig, BackendKind, Effort};
-    let mut h = harness(|| {
-        let a = demo::app(demo::engine(Mode::Experienced, true));
-        let cfg = BackendConfig {
-            name: "Claude Code".into(),
-            kind: BackendKind::AgentCli,
-            model: "claude-code".into(),
-            base_url: None,
-            ssh_host: None,
-            enabled: true,
-        };
-        a.hub.add_backend(cfg, None).unwrap();
-        a
-    });
-    h.state_mut().refresh_backends();
-    assert!(wait(&mut h, |a| a.backends.iter().any(|b| b.name == "Claude Code")));
-    h.state_mut().state.settings_open = true;
-    h.state_mut().state.settings_tab = craft_anything_ui_egui::state::SettingsTab::Ai;
-    h.run_steps(2);
-    h.get_by_label("Effort:");
-    assert!(h.state().backend_options.get("Claude Code").and_then(|o| o.effort).is_none(), "the usual level until one is chosen");
-    // Chosen through the dropdown itself, which shows the level in use.
-    h.get_by_value("high").click();
-    h.run();
-    h.get_by_label("max").click();
-    assert!(wait(&mut h, |a| a.backend_options.get("Claude Code").and_then(|o| o.effort) == Some(Effort::Max)));
-    h.run_steps(2);
-    h.get_by_value("max");
 }
 
 /// #1813: an OpenAI-compatible AI has an effort setting too, showing "default" (nothing sent)
@@ -2073,10 +1927,9 @@ fn an_openai_compatible_ais_effort_is_set_in_settings() {
             kind: BackendKind::OpenaiCompatible,
             model: "m".into(),
             base_url: Some("http://127.0.0.1:0/v1".into()),
-            ssh_host: None,
             enabled: true,
         };
-        a.hub.add_backend(cfg, None).unwrap();
+        a.hub.add_backend(cfg).unwrap();
         a
     });
     h.state_mut().refresh_backends();
@@ -2097,59 +1950,70 @@ fn an_openai_compatible_ais_effort_is_set_in_settings() {
     assert!(wait(&mut h, |a| a.backend_options.get("Box").and_then(|o| o.effort).is_none()));
 }
 
-/// Claude Code's model can be left at "Default (its own settings)", so a model customised in the
-/// person's own Claude Code config isn't overridden by a built-in default.
+/// OpenCode's model can be left at "OpenCode default", so a model customised in the person's own
+/// OpenCode config isn't overridden by a built-in default. Saving a choice checks it against the
+/// agent's own catalogue, so the run uses a stand-in `opencode` that lists one model.
 #[test]
-fn claude_codes_model_can_be_left_to_its_own_settings() {
-    use craft_anything_ai::BackendConfig;
-    let mut h = harness(|| {
-        let a = demo::app(demo::engine(Mode::Experienced, true));
+#[cfg(unix)]
+fn opencodes_model_can_be_left_to_its_own_settings() {
+    use craft_anything_ai::{AgentModel, BackendConfig, BackendEntry, BackendKind, BackendOptions, Effort};
+    use craft_anything_ui_egui::builders::AgentModelPicker;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("opencode");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\ncase \"$1 $2\" in\n  'api model.list') printf '%s' \
+         '{\"data\":[{\"id\":\"deep\",\"modelID\":\"deep\",\"providerID\":\"test\",\"name\":\"Deep\",\"enabled\":true,\"type\":\"chat\",\
+         \"variants\":[{\"id\":\"low\"},{\"id\":\"medium\"},{\"id\":\"high\"},{\"id\":\"xhigh\"},{\"id\":\"max\"}]}]}'\n    ;;\nesac\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let program = script.display().to_string();
+    let mut h = harness(move || {
+        let mut a = demo::app(demo::engine(Mode::Experienced, true));
         a.hub
-            .add_backend(
-                BackendConfig {
-                    name: "Claude Code".into(),
-                    kind: craft_anything_ai::BackendKind::AgentCli,
-                    model: "claude-code".into(),
-                    base_url: None,
-                    ssh_host: None,
-                    enabled: true,
-                },
-                None,
-            )
+            .add_backend_with(BackendEntry {
+                config: BackendConfig { name: "OpenCode".into(), kind: BackendKind::AgentCli, model: "opencode".into(), base_url: None, enabled: true },
+                options: BackendOptions { command: Some(program), ..Default::default() },
+            })
             .unwrap();
+        a.backends = a.hub.backends();
+        a.backend_options = a.hub.options();
+        a.state.settings_open = true;
+        a.state.settings_tab = craft_anything_ui_egui::state::SettingsTab::Ai;
+        a.agent_model_picker = Some(AgentModelPicker {
+            request: 1,
+            context: a.hub.model_context("OpenCode").unwrap(),
+            model: None,
+            thinking: None,
+            result: Some(Ok(vec![AgentModel { id: "test/deep".into(), name: "Deep".into(), thinking: Effort::ALL.into() }])),
+        });
         a
     });
-    h.state_mut().refresh_backends();
-    assert!(wait(&mut h, |a| a.backends.iter().any(|b| b.name == "Claude Code")));
-    h.state_mut().state.settings_open = true;
-    h.state_mut().state.settings_tab = craft_anything_ui_egui::state::SettingsTab::Ai;
+    h.run_steps(3);
+    // With no choice saved, the picker says the agent's own default, and no model is passed on a run.
+    h.get_by_label("Model: OpenCode default");
+    h.get_by_value("OpenCode default").click();
     h.run_steps(2);
-    // With no choice saved, the picker says the default, and no model is passed on a run.
-    h.get_by_label("Model: Claude Code default");
+    h.get_by_label("Deep · test/deep").click();
+    h.run_steps(2);
+    h.get_by_label("Apply").click();
+    assert!(wait(&mut h, |a| a.backend_options.get("OpenCode").and_then(|o| o.cli_model.as_deref()) == Some("test/deep")));
+    h.run_steps(2);
+    // The agent's own default as the first choice: choosing it clears the saved model, so the run
+    // passes no `--model` and the person's own OpenCode config decides.
     h.get_by_label("Change…").click();
-    assert!(wait(&mut h, |a| {
-        a.model_picker
-            .as_ref()
-            .is_some_and(|(_, m)| m.as_deref().is_some_and(|models| models.first().is_some_and(|m| m == craft_anything_ai::anthropic::CLAUDE_CODE_DEFAULT)))
-    }));
+    assert!(wait(&mut h, |a| a.agent_model_picker.as_ref().is_some_and(|p| p.result.is_some())));
     h.run_steps(2);
-    // The dropdown shows the saved choice and lists "Default (its own settings)" first.
-    h.get_by_value("Default (its own settings)").click();
+    h.get_by_value("test/deep").click();
     h.run_steps(2);
-    h.get_by_label("claude-sonnet-5-5").click();
-    assert!(wait(&mut h, |a| a.backend_options.get("Claude Code").and_then(|o| o.cli_model.as_deref()) == Some("claude-sonnet-5-5")));
+    h.get_by_label("OpenCode default").click();
     h.run_steps(2);
-    // "Default (its own settings)" as the first choice: choosing it clears the saved model, so the
-    // run passes no `--model` and the person's own Claude Code config decides.
-    h.get_by_label("Change…").click();
-    assert!(wait(&mut h, |a| a.model_picker.as_ref().is_some_and(|(_, m)| m.is_some())));
+    h.get_by_label("Apply").click();
+    assert!(wait(&mut h, |a| a.backend_options.get("OpenCode").is_some_and(|o| o.cli_model.is_none())));
     h.run_steps(2);
-    h.get_by_value("claude-sonnet-5-5").click();
-    h.run_steps(2);
-    h.get_by_label("Default (its own settings)").click();
-    assert!(wait(&mut h, |a| a.backend_options.get("Claude Code").is_some_and(|o| o.cli_model.is_none())));
-    h.run_steps(2);
-    h.get_by_label("Model: Claude Code default");
+    h.get_by_label("Model: OpenCode default");
 }
 
 /// The picker exposes only the chosen model's depths and clears an old depth when changing models.
@@ -2160,10 +2024,7 @@ fn opencode_picker_offers_only_the_selected_models_thinking_depths() {
     let mut h = harness(|| {
         let mut a = demo::app(demo::engine(Mode::Experienced, true));
         a.hub
-            .add_backend(
-                BackendConfig { name: "OpenCode".into(), kind: BackendKind::AgentCli, model: "opencode".into(), base_url: None, ssh_host: None, enabled: true },
-                None,
-            )
+            .add_backend(BackendConfig { name: "OpenCode".into(), kind: BackendKind::AgentCli, model: "opencode".into(), base_url: None, enabled: true })
             .unwrap();
         a.backends = a.hub.backends();
         a.backend_options = a.hub.options();
@@ -2200,66 +2061,6 @@ fn opencode_picker_offers_only_the_selected_models_thinking_depths() {
     h.get_by_label("Low");
     assert!(h.query_by_label("Max").is_none());
     assert!(h.query_by_label("Xhigh").is_none());
-}
-
-/// Claude Code's folder (its sign-in, so its account) is chosen in Settings → AI, and a second
-/// Claude Code can be added for a second account.
-#[test]
-fn claude_codes_account_folder_is_set_in_settings() {
-    use craft_anything_ai::{BackendConfig, BackendKind};
-    let mut h = harness(|| {
-        let mut a = demo::app(demo::engine(Mode::Experienced, true));
-        let cfg = BackendConfig {
-            name: "Claude Code".into(),
-            kind: BackendKind::AgentCli,
-            model: "claude-code".into(),
-            base_url: None,
-            ssh_host: None,
-            enabled: true,
-        };
-        a.hub.add_backend(cfg, None).unwrap();
-        a.detected = Some(demo::detected());
-        a
-    });
-    h.state_mut().refresh_backends();
-    assert!(wait(&mut h, |a| a.backends.iter().any(|b| b.name == "Claude Code")));
-    h.state_mut().state.settings_open = true;
-    h.state_mut().state.settings_tab = craft_anything_ui_egui::state::SettingsTab::Ai;
-    h.run_steps(2);
-    // Typed, `~/` and all, and saved on Enter.
-    let field = "Claude Code folder (CLAUDE_CONFIG_DIR)";
-    h.get_by_label(field).focus();
-    h.run_steps(2);
-    h.get_by_label(field).type_text("~/.claude-work");
-    h.run_steps(2);
-    h.key_press(egui::Key::Enter);
-    let chosen = |a: &CraftApp| a.backend_options.get("Claude Code").and_then(|o| o.config_dir.clone());
-    assert!(wait(&mut h, |a| chosen(a).as_deref() == Some("~/.claude-work")));
-    h.run_steps(2);
-    assert_eq!(h.get_by_label(field).value().as_deref(), Some("~/.claude-work"), "shows what's saved");
-    assert!(h.state().folder_inputs.is_empty(), "nothing left being typed");
-    // A relative folder is refused; the saved one stays.
-    h.state_mut().set_agent_folder("Claude Code", Some("claude-work".into()));
-    // Refusing a folder is background work too: an unchanged value alone does not mean the
-    // refusal has finished. Do not overlap it with the next settings mutation.
-    assert!(wait(&mut h, |a| a.jobs.running().next().is_none()));
-    assert_eq!(chosen(h.state()).as_deref(), Some("~/.claude-work"));
-    // Emptied, it's the usual folder again.
-    h.state_mut().set_agent_folder("Claude Code", Some(String::new()));
-    assert!(wait(&mut h, |a| chosen(a).is_none() && a.jobs.running().next().is_none()));
-    // Added already, so it's offered again under the next free name, on the coding agents' tab.
-    h.state_mut().state.detect_tab = Some(craft_anything_ui_egui::detect_tabs::DetectTab::Harnesses);
-    h.run_steps(2);
-    h.get_by_label("Add another").scroll_to_me();
-    h.run();
-    h.get_by_label("Add another").click();
-    assert!(
-        wait(&mut h, |a| a.backends.iter().any(|b| b.name == "Claude Code 2" && b.model == "claude-code")),
-        "backends: {:?}; jobs: {:?}; toasts: {:?}",
-        h.state().backends,
-        h.state().jobs.list.iter().map(|j| (&j.title, &j.outcome)).collect::<Vec<_>>(),
-        h.state().state.toasts
-    );
 }
 
 /// Zoom keys stop at 50% and 200%, Cmd/Ctrl 0 goes back to 100%, and a zoom saved outside the
@@ -2424,7 +2225,6 @@ fn settings_controls_change_builds_art_and_studying() {
     h.get_by_label("Use as a goal").click();
     h.run_steps(2);
     assert_eq!(h.state().settings.build.picture_good_enough, Some(80.0));
-    h.get_by_label("Budget for a new project");
     h.get_by_label("Plugins").click();
     h.run_steps(2);
     h.get_by_label("No plugins yet.");
@@ -2568,8 +2368,7 @@ fn stand_in_app(projects: std::path::PathBuf, runs: &craft_anything_ai::rebuild:
     use craft_anything_ai::{AiConfig, BackendConfig, BackendEntry, BackendKind, BackendOptions};
     let engine = demo::engine(Mode::Beginner, true);
     let mut cfg = AiConfig::default();
-    let agent =
-        BackendConfig { name: "Claude Code".into(), kind: BackendKind::AgentCli, model: "claude-code".into(), base_url: None, ssh_host: None, enabled: true };
+    let agent = BackendConfig { name: "OpenCode".into(), kind: BackendKind::AgentCli, model: "opencode".into(), base_url: None, enabled: true };
     cfg.upsert(BackendEntry { config: agent, options: BackendOptions::default() });
     engine.session().settings.ai = cfg.to_table().unwrap();
     let mut app = demo::app(engine);
@@ -2619,8 +2418,8 @@ fn a_note_waiting_for_the_builder_can_be_taken_back_into_the_prompt_box() {
     h.run_steps(2);
 }
 
-/// R5.3: a failed run says beside Try again what it used, its cost only when every turn reported
-/// one, and the next run counts only its own turns.
+/// R5.3: a failed run says beside Try again what it used, its token count as a lower bound when a
+/// turn reported none, and the next run counts only its own turns.
 #[test]
 fn a_failed_run_shows_what_it_used_beside_try_again() {
     use craft_anything_ai::AgentEvent;
@@ -2636,16 +2435,8 @@ fn a_failed_run_shows_what_it_used_beside_try_again() {
     h.state_mut().open_workspace(a.clone());
     h.state_mut().follow_up(Some("Add tags".into()));
     h.run_steps(2);
-    let turn = |cost_usd| {
-        RunEvent::Agent(AgentEvent::TurnDone {
-            backend: "Claude Code".into(),
-            input_tokens: 9_000,
-            output_tokens: 3_000,
-            tokens_unknown: false,
-            cost_usd,
-            cost_is_estimate: true,
-        })
-    };
+    let turn =
+        |tokens_unknown: bool| RunEvent::Agent(AgentEvent::TurnDone { backend: "OpenCode".into(), input_tokens: 9_000, output_tokens: 3_000, tokens_unknown });
     let fail = |runs: &StandIns| {
         let message = "The builder stopped.".to_string();
         assert!(runs.send(&a.root, RunEvent::Agent(AgentEvent::Error { message: message.clone(), remediation: None, log: None })));
@@ -2655,22 +2446,22 @@ fn a_failed_run_shows_what_it_used_beside_try_again() {
         h.query_all_by_label_contains("This run used").map(|n| n.accesskit_node().label().or_else(|| n.value()).unwrap_or_default()).collect::<Vec<_>>()
     };
 
-    assert!(runs.send(&a.root, turn(Some(0.25))));
-    assert!(runs.send(&a.root, turn(Some(0.25))));
+    assert!(runs.send(&a.root, turn(false)));
+    assert!(runs.send(&a.root, turn(false)));
     fail(&runs);
     h.run_steps(3);
     let shown = used(&h);
-    assert!(shown.len() == 1 && shown[0].contains("24k tokens") && shown[0].contains("$0.50"), "{shown:?}");
+    assert!(shown.len() == 1 && shown[0].contains("24k tokens"), "{shown:?}");
 
-    // Try again: one turn with no cost of its own, so tokens only, and only this run's.
+    // Try again: a turn whose builder reported no tokens, and only this run's.
     h.get_by_label("Try again").click();
     h.run_steps(2);
     assert!(used(&h).is_empty(), "nothing beside a run that is working");
-    assert!(runs.send(&a.root, turn(None)));
+    assert!(runs.send(&a.root, turn(true)));
     fail(&runs);
     h.run_steps(3);
     let shown = used(&h);
-    assert!(shown.len() == 1 && shown[0].contains("12k tokens") && shown[0].contains("isn't known") && !shown[0].contains('$'), "{shown:?}");
+    assert!(shown.len() == 1 && shown[0].contains("12k+ tokens") && !shown[0].contains('$'), "{shown:?}");
 
     // A run that ended before any turn finished used nothing it can say.
     h.get_by_label("Try again").click();
@@ -2952,7 +2743,7 @@ fn a_projects_saved_time_and_ai_use_show_beside_it_and_the_session_total_in_the_
     let root = d.path().to_path_buf();
     ProjectUsage::update(&root, |u| {
         u.work_ms = 725_000;
-        u.add_turn(1_180_000, 42_000, Some(3.21), true);
+        u.add_turn(1_180_000, 42_000);
     })
     .unwrap();
     let mut h = harness(move || {
@@ -2961,29 +2752,26 @@ fn a_projects_saved_time_and_ai_use_show_beside_it_and_the_session_total_in_the_
         if let Some(ws) = a.workspace.as_mut() {
             ws.root = root.clone();
         }
-        a.session_usage.add_turn(1_180_000, 42_000, Some(3.21), true);
+        a.session_usage.add_turn(1_180_000, 42_000);
         a
     });
     h.run_steps(3);
     h.get_by_label("Time spent");
     h.get_by_label("12m 05s");
-    // A coding agent's figure is called an estimate, in the open and not only on hover.
-    h.get_by_label("AI cost (estimate)");
-    h.get_by_label("The coding agent's estimate at API prices, not your bill. A subscription isn't charged this.");
+    // A local model is counted in tokens, never in money.
+    h.get_by_label("Tokens");
     h.get_by_label("1.2M");
-    // The project's row and the title bar's session total.
-    h.get_by_label("about $3.21");
-    h.get_by_label("about $3.21 (estimate)");
+    assert!(h.query_all_by_label_contains("$").next().is_none(), "no money anywhere");
 }
 
 #[test]
-fn a_big_cost_doesnt_paint_over_its_caption() {
+fn a_big_token_count_doesnt_paint_over_its_caption() {
     use craft_anything_engine::workspace::ProjectUsage;
     let d = tempfile::tempdir().unwrap();
     let root = d.path().to_path_buf();
     ProjectUsage::update(&root, |u| {
         u.work_ms = 725_000;
-        u.add_turn(1_180_000, 42_000, Some(13_021.36), true);
+        u.add_turn(13_021_000_000, 42_000);
     })
     .unwrap();
     let mut h = harness(move || {
@@ -2995,8 +2783,8 @@ fn a_big_cost_doesnt_paint_over_its_caption() {
         a
     });
     h.run_steps(3);
-    let caption = h.get_by_label("AI cost (estimate)").rect();
-    let value = h.get_by_label("about $13021.36").rect();
+    let caption = h.get_by_label("Tokens").rect();
+    let value = h.get_by_label("13021.0M").rect();
     assert!(!caption.intersects(value), "{caption:?} and {value:?}");
 }
 
@@ -3089,14 +2877,7 @@ fn a_running_build_says_what_it_is_on_and_opens_up_into_its_activity() {
     let mut h = harness(move || {
         let engine = demo::engine(Mode::Beginner, true);
         let mut cfg = AiConfig::default();
-        let agent = BackendConfig {
-            name: "Claude Code".into(),
-            kind: BackendKind::AgentCli,
-            model: "claude-code".into(),
-            base_url: None,
-            ssh_host: None,
-            enabled: true,
-        };
+        let agent = BackendConfig { name: "Claude Code".into(), kind: BackendKind::AgentCli, model: "claude-code".into(), base_url: None, enabled: true };
         cfg.upsert(BackendEntry { config: agent, options: BackendOptions::default() });
         engine.session().settings.ai = cfg.to_table().unwrap();
         let mut app = demo::app(engine);
@@ -3151,14 +2932,7 @@ fn the_build_details_box_keeps_its_height_wraps_and_opens_in_its_own_window() {
     let mut h = harness(move || {
         let engine = demo::engine(Mode::Beginner, true);
         let mut cfg = AiConfig::default();
-        let agent = BackendConfig {
-            name: "Claude Code".into(),
-            kind: BackendKind::AgentCli,
-            model: "claude-code".into(),
-            base_url: None,
-            ssh_host: None,
-            enabled: true,
-        };
+        let agent = BackendConfig { name: "Claude Code".into(), kind: BackendKind::AgentCli, model: "claude-code".into(), base_url: None, enabled: true };
         cfg.upsert(BackendEntry { config: agent, options: BackendOptions::default() });
         engine.session().settings.ai = cfg.to_table().unwrap();
         let mut app = demo::app(engine);
@@ -3285,14 +3059,7 @@ fn a_build_that_stopped_part_way_offers_to_continue() {
     let mut h = harness(move || {
         let engine = demo::engine(Mode::Beginner, true);
         let mut cfg = AiConfig::default();
-        let agent = BackendConfig {
-            name: "Claude Code".into(),
-            kind: BackendKind::AgentCli,
-            model: "claude-code".into(),
-            base_url: None,
-            ssh_host: None,
-            enabled: true,
-        };
+        let agent = BackendConfig { name: "Claude Code".into(), kind: BackendKind::AgentCli, model: "claude-code".into(), base_url: None, enabled: true };
         cfg.upsert(BackendEntry { config: agent, options: BackendOptions::default() });
         engine.session().settings.ai = cfg.to_table().unwrap();
         let mut app = demo::app(engine);
@@ -3640,26 +3407,26 @@ fn make_says_who_builds_and_a_picked_builder_stays_with_the_project() {
     let (dir, r) = (d.path().to_path_buf(), runs.clone());
     let mut h = harness(move || {
         let mut a = stand_in_app(dir, &r);
-        // Claude Code is set up, and so is an API key.
-        let cfg = |name: &str, kind, model: &str| BackendConfig { name: name.into(), kind, model: model.into(), base_url: None, ssh_host: None, enabled: true };
-        a.backends = vec![cfg("Claude", BackendKind::Anthropic, "claude-opus-5-5"), cfg("Claude Code", BackendKind::AgentCli, "claude-code")];
+        // An agent app is set up, and so is a local model server.
+        let cfg = |name: &str, kind, model: &str| BackendConfig { name: name.into(), kind, model: model.into(), base_url: None, enabled: true };
+        a.backends = vec![cfg("Local", BackendKind::OpenaiCompatible, "qwen3:8b"), cfg("OpenCode", BackendKind::AgentCli, "opencode")];
         a
     });
     h.run_steps(3);
     // The agent app builds by default, and every AI that can build is offered by name.
     let combo = h.get_all_by_label("Built by").last().unwrap();
-    assert_eq!(combo.value().as_deref(), Some("Automatic (Claude Code)"));
+    assert_eq!(combo.value().as_deref(), Some("Automatic (OpenCode)"));
     let names: Vec<String> = h.state().builder_choices().into_iter().map(|c| c.name).collect();
-    assert_eq!(names, ["Claude", "Claude Code"]);
+    assert_eq!(names, ["Local", "OpenCode"]);
     // Picked explicitly, though it's also the default: it stays with the project.
-    h.state_mut().state.make.ai = Some("Claude Code".into());
+    h.state_mut().state.make.ai = Some("OpenCode".into());
     h.run_steps(2);
-    assert_eq!(h.get_all_by_label("Built by").last().unwrap().value().as_deref(), Some("Claude Code"));
+    assert_eq!(h.get_all_by_label("Built by").last().unwrap().value().as_deref(), Some("OpenCode"));
     h.state_mut().state.make.request = "A notes app".into();
     h.state_mut().start_make();
     assert!(wait(&mut h, |a| a.creating.is_none() && a.workspace.is_some()));
     let root = h.state().workspace.as_ref().unwrap().root.clone();
-    assert_eq!(Workspace::open(&root).unwrap().manifest.builder.as_deref(), Some("Claude Code"), "the project remembers it");
+    assert_eq!(Workspace::open(&root).unwrap().manifest.builder.as_deref(), Some("OpenCode"), "the project remembers it");
     h.state_mut().pause();
     assert!(runs.finish(&root));
     h.run_steps(2);
@@ -3669,52 +3436,38 @@ fn make_says_who_builds_and_a_picked_builder_stays_with_the_project() {
 fn a_turned_off_make_choice_says_who_builds_instead() {
     let mut h = harness(|| {
         let mut a = demo::app(demo::engine(Mode::Beginner, true));
-        a.backends.push(BackendConfig {
-            name: "Off".into(),
-            kind: BackendKind::Anthropic,
-            model: "test-model".into(),
-            base_url: None,
-            ssh_host: None,
-            enabled: false,
-        });
+        a.backends.push(BackendConfig { name: "Off".into(), kind: BackendKind::OpenaiCompatible, model: "test-model".into(), base_url: None, enabled: false });
         a.state.make.ai = Some("Off".into());
         a
     });
     h.run_steps(3);
     // The stale draft goes back to Automatic, and the toast says who builds instead.
     assert!(h.state().state.make.ai.is_none());
-    assert_eq!(h.get_all_by_label("Built by").last().unwrap().value().as_deref(), Some("Automatic (Claude)"));
-    assert!(h.state().state.toasts.iter().any(|(t, err)| !*err && t.contains("Off") && t.contains("Claude")), "{:?}", h.state().state.toasts);
+    assert_eq!(h.get_all_by_label("Built by").last().unwrap().value().as_deref(), Some("Automatic (Local)"));
+    assert!(h.state().state.toasts.iter().any(|(t, err)| !*err && t.contains("Off") && t.contains("Local")), "{:?}", h.state().state.toasts);
 }
 
 #[test]
 fn a_turned_off_or_removed_saved_builder_says_who_builds_instead() {
     let mut h = harness(|| {
         let mut a = demo::app(demo::engine(Mode::Beginner, true));
-        a.backends.push(BackendConfig {
-            name: "Off".into(),
-            kind: BackendKind::Anthropic,
-            model: "test-model".into(),
-            base_url: None,
-            ssh_host: None,
-            enabled: false,
-        });
+        a.backends.push(BackendConfig { name: "Off".into(), kind: BackendKind::OpenaiCompatible, model: "test-model".into(), base_url: None, enabled: false });
         a
     });
     h.run_steps(2);
 
     // A turned-off saved builder: the default builds, and the person is told which one.
-    assert_eq!(h.state_mut().builder_backend(Some("Off")).as_deref(), Some("Claude"));
-    assert!(h.state().state.toasts.iter().any(|(t, err)| !*err && t.contains("Off") && t.contains("Claude")), "{:?}", h.state().state.toasts);
+    assert_eq!(h.state_mut().builder_backend(Some("Off")).as_deref(), Some("Local"));
+    assert!(h.state().state.toasts.iter().any(|(t, err)| !*err && t.contains("Off") && t.contains("Local")), "{:?}", h.state().state.toasts);
 
     // A removed one too.
-    assert_eq!(h.state_mut().builder_backend(Some("Gone")).as_deref(), Some("Claude"));
-    assert!(h.state().state.toasts.iter().any(|(t, err)| !*err && t.contains("Gone") && t.contains("Claude")), "{:?}", h.state().state.toasts);
+    assert_eq!(h.state_mut().builder_backend(Some("Gone")).as_deref(), Some("Local"));
+    assert!(h.state().state.toasts.iter().any(|(t, err)| !*err && t.contains("Gone") && t.contains("Local")), "{:?}", h.state().state.toasts);
 
     // An enabled choice, and Automatic, say nothing.
     let quiet = h.state().state.toasts.len();
-    assert_eq!(h.state_mut().builder_backend(Some("Claude")).as_deref(), Some("Claude"));
-    assert_eq!(h.state_mut().builder_backend(None).as_deref(), Some("Claude"));
+    assert_eq!(h.state_mut().builder_backend(Some("Local")).as_deref(), Some("Local"));
+    assert_eq!(h.state_mut().builder_backend(None).as_deref(), Some("Local"));
     assert_eq!(h.state().state.toasts.len(), quiet, "no replacement notice when nothing was replaced");
 }
 
@@ -3728,7 +3481,7 @@ fn with_nothing_to_build_with_start_offers_what_was_found_instead_of_a_dead_end(
         a
     });
     h.run_steps(3);
-    h.get_by_label("Building needs a coding agent such as Claude Code, or an AI with an API key.");
+    h.get_by_label("Building needs a coding agent on this computer, or a local model server.");
     h.state_mut().state.make.request = "A notes app".into();
     // The fixture supplies discovery results; keep host detection out of this UI test.
     h.state_mut().detecting = true;
@@ -3740,57 +3493,9 @@ fn with_nothing_to_build_with_start_offers_what_was_found_instead_of_a_dead_end(
     h.state_mut().detected = Some(demo::detected());
     h.run_steps(2);
     h.get_by_label("Look again");
-    h.get_by_label("Use an API key…");
+    h.get_by_label("Add an AI in Settings…");
     assert!(h.state().can_build(), "an agent app that was found can build: one rule for the warning and Start");
-    h.get_by_label("Build with Claude Code");
-}
-
-/// #259: with only the Claude desktop app installed, the dialog says that building needs Claude
-/// Code apart from it, instead of only "No coding agent was found".
-#[test]
-fn only_the_claude_desktop_app_is_named_when_nothing_can_build() {
-    use craft_anything_ai::detect::DetectHint;
-    let mut h = harness(|| {
-        let mut a = demo::app(demo::engine(Mode::Beginner, true));
-        a.backends.clear();
-        a.detected = Some(Vec::new());
-        a
-    });
-    h.run_steps(3);
-    h.state_mut().state.make.request = "A notes app".into();
-    h.state_mut().start_make();
-    // The dialog looks on this computer when it opens; let that finish before standing in for it.
-    assert!(wait(&mut h, |a| !a.detecting));
-    h.state_mut().detected = Some(Vec::new());
-    h.state_mut().detect_hints = vec![DetectHint::ClaudeDesktopWithoutCli { app: "Claude".into() }];
-    h.run_steps(2);
-    h.get_by_label("No coding agent was found on this computer yet.");
-    h.get_by_label("The Claude desktop app is installed, but building needs Claude Code, its separate command-line tool. Install Claude Code, sign in to it once in a terminal, then look again.");
-
-    // Agents suggested from `~/.ssh/config` aren't checked, so the hint stays (review of #781).
-    use craft_anything_ai::{BackendConfig, Detected};
-    let remote = |name: &str| Detected {
-        suggestion: BackendConfig {
-            name: name.into(),
-            kind: craft_anything_ai::BackendKind::AgentCli,
-            model: "claude-code".into(),
-            base_url: None,
-            ssh_host: Some("box".into()),
-            enabled: true,
-        },
-        reason: "From ~/.ssh/config".into(),
-        needs_key: false,
-    };
-    h.state_mut().detected = Some(vec![remote("Claude Code on box")]);
-    h.run_steps(2);
-    h.get_by_label("The Claude desktop app is installed, but building needs Claude Code, its separate command-line tool. Install Claude Code, sign in to it once in a terminal, then look again.");
-    // An agent found on this computer can build, so the hint goes.
-    let mut local = remote("Codex");
-    local.suggestion.ssh_host = None;
-    local.suggestion.model = "codex".into();
-    h.state_mut().detected = Some(vec![remote("Claude Code on box"), local]);
-    h.run_steps(2);
-    assert!(h.query_by_label("The Claude desktop app is installed, but building needs Claude Code, its separate command-line tool. Install Claude Code, sign in to it once in a terminal, then look again.").is_none());
+    h.get_by_label("Build with OpenCode");
 }
 
 /// The discovery tabs and Detect action stay separate and evenly spaced in Settings → AI.
@@ -3801,20 +3506,12 @@ fn ai_discovery_controls_have_even_spacing() {
             let mut a = demo::app(demo::engine(mode, true));
             a.backends.clear();
             a.detected = Some(
-                [BackendKind::Openai, BackendKind::AgentCli]
+                [BackendKind::OpenaiCompatible, BackendKind::AgentCli]
                     .into_iter()
                     .flat_map(|kind| {
                         (0..count).map(move |i| craft_anything_ai::Detected {
-                            suggestion: BackendConfig {
-                                name: format!("Fixture {kind:?} {i}"),
-                                kind,
-                                model: "fixture".into(),
-                                base_url: None,
-                                ssh_host: None,
-                                enabled: true,
-                            },
+                            suggestion: BackendConfig { name: format!("Fixture {kind:?} {i}"), kind, model: "fixture".into(), base_url: None, enabled: true },
                             reason: "Controlled discovery result".into(),
-                            needs_key: false,
                         })
                     })
                     .collect(),
@@ -3844,18 +3541,10 @@ fn ai_discovery_controls_have_even_spacing() {
 #[test]
 fn a_found_ais_long_reason_wraps_beside_its_add_button() {
     use craft_anything_ai::Detected;
-    let reason = "Found the claude command on this computer, in a folder that another account's settings also point at, so adding it here uses the same sign-in as that one.";
+    let reason = "Found the opencode command on this computer, in a folder that another account's settings also point at, so adding it here uses the same sign-in as that one.";
     let found = Detected {
-        suggestion: BackendConfig {
-            name: "Claude Code".into(),
-            kind: BackendKind::AgentCli,
-            model: "claude-code".into(),
-            base_url: None,
-            ssh_host: None,
-            enabled: true,
-        },
+        suggestion: BackendConfig { name: "OpenCode".into(), kind: BackendKind::AgentCli, model: "opencode".into(), base_url: None, enabled: true },
         reason: reason.into(),
-        needs_key: false,
     };
     let mut h = harness_sized(egui::vec2(900.0, 1000.0), move || {
         let mut a = demo::app(demo::engine(Mode::Experienced, true));
@@ -3894,48 +3583,10 @@ fn an_ai_can_be_turned_off_and_removed_in_settings() {
     assert!(wait(&mut h, |a| a.backends.first().is_some_and(|b| !b.enabled)), "kept, but off");
     assert!(!h.state().can_build(), "an AI that's off doesn't build");
     h.run_steps(2);
-    h.get_by_label("Remove Claude Code").click();
+    h.get_by_label("Remove OpenCode").click();
     h.run_steps(2);
-    h.get_by_label("Remove it and its key").click();
+    h.get_by_label("Remove it").click();
     assert!(wait(&mut h, |a| a.backends.is_empty()), "removed");
-}
-
-/// A key save for a backend is still running: its Remove must not start, or the save can write
-/// the key back after the backend and its key are gone.
-#[test]
-fn a_backend_cant_be_removed_while_its_key_is_being_saved() {
-    let mut h = harness(|| {
-        let mut a = demo::app(demo::engine(Mode::Experienced, true));
-        a.hub
-            .add_backend(
-                BackendConfig {
-                    name: "OpenAI test".into(),
-                    kind: BackendKind::Openai,
-                    model: "gpt-test".into(),
-                    base_url: None,
-                    ssh_host: None,
-                    enabled: true,
-                },
-                None,
-            )
-            .unwrap();
-        a.backends = a.hub.backends();
-        a.state.settings_open = true;
-        a.state.settings_tab = craft_anything_ui_egui::state::SettingsTab::Ai;
-        a
-    });
-    h.run_steps(3);
-    h.get_by_label("Remove OpenAI test").click();
-    h.run_steps(2);
-    h.state_mut().backend_key_pending.insert("OpenAI test".into());
-    h.run_steps(2);
-    h.get_by_label("Remove it and its key").click();
-    h.run_steps(3);
-    assert!(h.state().backends.iter().any(|b| b.name == "OpenAI test"), "the backend stays while its key is being saved");
-    h.state_mut().backend_key_pending.remove("OpenAI test");
-    h.run_steps(2);
-    h.get_by_label("Remove it and its key").click();
-    assert!(wait(&mut h, |a| a.backends.iter().all(|b| b.name != "OpenAI test")), "removed once the key save finished");
 }
 
 #[test]

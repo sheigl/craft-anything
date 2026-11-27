@@ -1,7 +1,6 @@
-//! What the AI has used: each project's building time, tokens and reported cost (saved by its
-//! runs in `usage.json`, so they add up across restarts), and the session's total since the app
-//! opened. An API key's cost comes from what it was charged; Claude Code gives its own estimate
-//! at API prices, which isn't a bill (a subscription may cover it); other agents give tokens only.
+//! What the AI has used: each project's building time and tokens (saved by its runs in
+//! `usage.json`, so they add up across restarts), and the session's total since the app opened.
+//! A local model isn't billed per token, so the app counts tokens and time, never money.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -59,14 +58,6 @@ impl ProjectClock {
         if self.unreadable { tr("Unknown") } else { duration_words(self.elapsed()) }
     }
 
-    /// The cost row, if there's one to show. An unreadable record is an unknown cost, never $0.
-    pub fn cost(&self) -> Option<CostStat> {
-        if self.unreadable {
-            return Some(CostStat { label: "AI cost", value: tr("Unknown"), note: None });
-        }
-        self.saved.priced.then(|| cost_stat(&self.saved))
-    }
-
     /// The token count, if there's one to show. An unreadable record is an unknown count, never 0.
     pub fn tokens(&self) -> Option<String> {
         if self.unreadable {
@@ -83,48 +74,6 @@ impl ProjectClock {
         explain(&self.saved, counts)
     }
 }
-
-/// "about $3.20".
-pub fn cost_words(usd: f64) -> String {
-    trf("about ${n}", &[("n", &format!("{usd:.2}"))])
-}
-
-/// Below this, a difference between two amounts is rounding, not money.
-const NOT_MONEY: f64 = 0.005;
-
-/// Approximate asset price, retaining the asset table's sub-cent precision rule.
-pub fn asset_cost_words(usd: f64) -> String {
-    if usd > 0.0 && usd < NOT_MONEY { tr("under $0.01") } else { cost_words(usd) }
-}
-
-/// How to show a project's cost. A coding agent's figure is an estimate and is called one: it's
-/// never shown as if it were what the person paid.
-#[derive(Debug, Clone, PartialEq)]
-pub struct CostStat {
-    /// Translated when drawn.
-    pub label: &'static str,
-    pub value: String,
-    /// Shown under the number. Translated when drawn.
-    pub note: Option<&'static str>,
-}
-
-pub fn cost_stat(u: &ProjectUsage) -> CostStat {
-    let estimated = u.estimated_usd();
-    if estimated < NOT_MONEY {
-        return CostStat { label: "AI cost", value: cost_words(u.cost_usd), note: None };
-    }
-    if u.api_billed_usd < NOT_MONEY {
-        return CostStat { label: "AI cost (estimate)", value: cost_words(u.cost_usd), note: Some(ESTIMATE_NOTE) };
-    }
-    CostStat { label: "AI cost (part estimate)", value: cost_words(u.cost_usd), note: Some(ESTIMATE_NOTE) }
-}
-
-/// The cost in few words, for the title bar.
-pub fn cost_short(u: &ProjectUsage) -> String {
-    if u.estimated_usd() < NOT_MONEY { cost_words(u.cost_usd) } else { trf("{cost} (estimate)", &[("cost", &cost_words(u.cost_usd))]) }
-}
-
-const ESTIMATE_NOTE: &str = "The coding agent's estimate at API prices, not your bill. A subscription isn't charged this.";
 
 /// "830", "12k", "1.2M".
 pub fn tokens_short(n: u64) -> String {
@@ -158,25 +107,21 @@ pub fn token_total(u: &ProjectUsage, units: bool) -> String {
     reported_tokens(u.tokens(), u.tokens_incomplete, units)
 }
 
-/// What one run's turns used, for the line beside Try again. Its cost is shown only when every
-/// turn reported its own: a resumed agent's turn may not have one (`claude_cost`), and a total
-/// missing some turns would read as the whole run's.
+/// What one run's turns used, for the line beside Try again.
 #[derive(Debug, Clone, Default)]
 pub struct RunTally {
     used: ProjectUsage,
     turns: u32,
-    unpriced: bool,
 }
 
 impl RunTally {
-    pub fn add_turn(&mut self, input: u64, output: u64, tokens_unknown: bool, cost_usd: Option<f64>, estimate: bool) {
+    pub fn add_turn(&mut self, input: u64, output: u64, tokens_unknown: bool) {
         self.turns += 1;
         self.used.tokens_incomplete |= tokens_unknown;
-        self.unpriced |= !cost_usd.is_some_and(|c| c.is_finite() && c >= 0.0);
-        self.used.add_turn(input, output, cost_usd, estimate);
+        self.used.add_turn(input, output);
     }
 
-    /// "This run used 12k tokens, about $0.40 (estimate).", or nothing before its first turn ends.
+    /// "This run used 12k tokens.", or nothing before its first turn ends.
     pub fn words(&self) -> Option<String> {
         if self.turns == 0 {
             return None;
@@ -185,11 +130,7 @@ impl RunTally {
             return Some(tr("This run's builder didn't report how many tokens it used."));
         }
         let tokens = token_total(&self.used, true);
-        Some(if self.unpriced {
-            trf("This run used {tokens}. Its cost isn't known: not every turn reported its own.", &[("tokens", &tokens)])
-        } else {
-            trf("This run used {tokens}, {cost}.", &[("tokens", &tokens), ("cost", &cost_short(&self.used))])
-        })
+        Some(trf("This run used {tokens}.", &[("tokens", &tokens)]))
     }
 }
 
@@ -209,12 +150,6 @@ pub fn explain(u: &ProjectUsage, counts: &str) -> String {
     let input = reported_tokens(u.input_tokens, u.tokens_incomplete, true);
     let output = reported_tokens(u.output_tokens, u.tokens_incomplete, true);
     let mut lines = vec![trf("{in} in, {out} out.", &[("in", &input), ("out", &output)])];
-    if u.priced && u.estimated_usd() >= NOT_MONEY {
-        lines.push(tr(ESTIMATE_NOTE));
-        if u.api_billed_usd >= NOT_MONEY {
-            lines.push(trf("Of this, {cost} was charged to an API key.", &[("cost", &cost_words(u.api_billed_usd))]));
-        }
-    }
     lines.push(tr(counts));
     lines.join("\n")
 }
@@ -235,65 +170,29 @@ mod tests {
         assert_eq!(c.elapsed(), Duration::from_secs(725));
     }
 
-    /// An unreadable usage.json shows as unknown, never as $0 or 0 tokens.
+    /// An unreadable usage.json shows as unknown, never as 0 tokens.
     #[test]
     fn an_unreadable_usage_record_is_unknown_not_zero() {
         let dir = tempfile::tempdir().unwrap();
         let c = ProjectClock::load(dir.path());
-        assert!(!c.unreadable && !c.shown() && c.cost().is_none() && c.tokens().is_none(), "no file: nothing to show");
+        assert!(!c.unreadable && !c.shown() && c.tokens().is_none(), "no file: nothing to show");
 
         std::fs::write(dir.path().join(craft_anything_engine::workspace::USAGE_FILE), b"{ not json").unwrap();
         let mut c = ProjectClock::load(dir.path());
         assert!(c.unreadable && c.shown());
-        let cost = c.cost().unwrap();
-        assert_eq!((cost.label, cost.value.as_str()), ("AI cost", "Unknown"));
         assert_eq!(c.tokens().as_deref(), Some("Unknown"));
         assert_eq!(c.time_words(), "Unknown");
         assert!(c.explain("x").contains("couldn't be read"));
-        for shown in [cost.value, c.tokens().unwrap(), c.time_words(), c.explain("x")] {
-            assert!(!shown.contains('$') && !shown.contains('0'), "no amount stands in for it: {shown}");
+        for shown in [c.tokens().unwrap(), c.time_words(), c.explain("x")] {
+            assert!(!shown.contains('0'), "no amount stands in for it: {shown}");
         }
 
         // Fixed: read again, it's known.
         ProjectUsage::update(dir.path(), |_| {}).unwrap_err();
-        std::fs::write(dir.path().join(craft_anything_engine::workspace::USAGE_FILE), br#"{"version":1,"cost_usd":1.5,"priced":true}"#).unwrap();
+        std::fs::write(dir.path().join(craft_anything_engine::workspace::USAGE_FILE), br#"{"version":1,"input_tokens":12,"output_tokens":3}"#).unwrap();
         c.saved_again(dir.path(), false);
         assert!(!c.unreadable);
-        assert_eq!(c.cost().unwrap().value, "about $1.50");
-    }
-
-    #[test]
-    fn a_coding_agents_cost_is_called_an_estimate_and_a_keys_is_not() {
-        let mut agent = ProjectUsage::default();
-        agent.add_turn(10, 10, Some(3.12), true);
-        let stat = cost_stat(&agent);
-        assert_eq!((stat.label, stat.value.as_str()), ("AI cost (estimate)", "about $3.12"));
-        assert!(stat.note.unwrap().contains("not your bill"));
-        assert_eq!(cost_short(&agent), "about $3.12 (estimate)");
-        assert!(explain(&agent, "x").contains("not your bill"));
-
-        let mut key = ProjectUsage::default();
-        key.add_turn(10, 10, Some(1.5), false);
-        assert_eq!(cost_stat(&key), CostStat { label: "AI cost", value: "about $1.50".into(), note: None });
-        assert_eq!(cost_short(&key), "about $1.50");
-        assert!(!explain(&key, "x").contains("estimate"));
-
-        // Both in one project: the total, said to be partly an estimate, and the charged part.
-        key.add_turn(10, 10, Some(2.0), true);
-        assert_eq!(cost_stat(&key).label, "AI cost (part estimate)");
-        assert_eq!(cost_stat(&key).value, "about $3.50");
-        assert!(explain(&key, "x").contains("about $1.50 was charged"));
-    }
-
-    #[test]
-    fn a_saved_cost_from_before_the_split_counts_as_an_estimate() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join(craft_anything_engine::workspace::USAGE_FILE),
-            r#"{"version":1,"work_ms":5,"input_tokens":1,"output_tokens":1,"cost_usd":3.12,"priced":true}"#,
-        )
-        .unwrap();
-        assert_eq!(cost_stat(&ProjectUsage::read(dir.path()).known().unwrap()).label, "AI cost (estimate)");
+        assert_eq!(c.tokens().as_deref(), Some("15"));
     }
 
     #[test]
@@ -304,7 +203,7 @@ mod tests {
         assert!(usage.used_anything());
         assert_eq!(token_total(&usage, true), "Unknown");
         assert!(explain(&usage, "x").starts_with("Unknown in, Unknown out."));
-        usage.add_turn(17, 0, None, false);
+        usage.add_turn(17, 0);
         assert_eq!(token_total(&usage, true), "17+ tokens");
         assert_eq!(token_total(&usage, false), "17+");
         assert_eq!(reported_tokens(999, true, false), "999+");
@@ -315,44 +214,31 @@ mod tests {
     }
 
     #[test]
-    fn a_runs_cost_is_shown_only_when_every_turn_reported_its_own() {
+    fn a_run_says_what_it_used_once_its_first_turn_ends() {
         assert!(RunTally::default().words().is_none(), "no turn ended: nothing to say");
 
-        let mut priced = RunTally::default();
-        priced.add_turn(9_000, 3_000, false, Some(0.25), false);
-        priced.add_turn(9_000, 3_000, false, Some(0.25), false);
-        let words = priced.words().unwrap();
-        assert!(words.contains("24k tokens") && words.contains("$0.50"), "{words}");
+        let mut tally = RunTally::default();
+        tally.add_turn(9_000, 3_000, false);
+        tally.add_turn(9_000, 3_000, false);
+        let words = tally.words().unwrap();
+        assert!(words.contains("24k tokens"), "{words}");
+        assert!(!words.contains('$'), "a local model is never shown as money: {words}");
 
-        // An agent's figure is called an estimate, as on the project screen.
-        let mut estimate = RunTally::default();
-        estimate.add_turn(10, 10, false, Some(1.0), true);
-        assert!(estimate.words().unwrap().contains("(estimate)"));
-
-        for unpriced in [None, Some(f64::NAN), Some(-1.0)] {
-            let mut tally = priced.clone();
-            tally.add_turn(9_000, 3_000, false, unpriced, false);
-            let words = tally.words().unwrap();
-            assert!(words.contains("36k tokens") && words.contains("isn't known") && !words.contains('$'), "{unpriced:?}: {words}");
-        }
-
-        let mut partial = priced.clone();
-        partial.add_turn(0, 0, true, None, false);
-        assert!(partial.words().unwrap().contains("24k+ tokens"), "an unreported turn makes the count a lower bound");
+        let mut partial = RunTally::default();
+        partial.add_turn(9_000, 3_000, false);
+        partial.add_turn(0, 0, true);
+        assert!(partial.words().unwrap().contains("12k+ tokens"), "an unreported turn makes the count a lower bound");
 
         let mut unknown = RunTally::default();
-        unknown.add_turn(0, 0, true, None, false);
+        unknown.add_turn(0, 0, true);
         let words = unknown.words().unwrap();
         assert!(words.contains("didn't report") && !words.contains('0'), "{words}");
     }
 
     #[test]
     fn plain_words_for_numbers() {
-        assert_eq!(asset_cost_words(0.0031), "under $0.01");
-        assert_eq!(asset_cost_words(0.65), "about $0.65");
         assert_eq!(tokens_words(830), "830 tokens");
         assert_eq!(tokens_short(1_180_000), "1.2M");
-        assert_eq!(cost_words(3.21), "about $3.21");
         assert_eq!(duration_words(Duration::from_secs(45)), "45s");
         assert_eq!(duration_words(Duration::from_secs(725)), "12m 05s");
         assert_eq!(duration_words(Duration::from_secs(3840)), "1h 04m");

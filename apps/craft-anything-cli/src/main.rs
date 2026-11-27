@@ -272,12 +272,6 @@ fn run(cli: Cli) -> u8 {
             };
             if let Some(dir) = inbox {
                 engine.session().ext.insert(Arc::new(craft_anything_engine::inbox::InboxDir(dir.clone())));
-                // A builder can generate game assets with the person's keys (one per asset
-                // provider), read here from the keychain so none appears on a command line or in
-                // a log.
-                let providers = engine.session().ext.get::<craft_anything_engines::assets::AssetProviders>().map(|p| p.as_ref().clone()).unwrap_or_default();
-                let keys = craft_anything_ai::keys::asset_keys(&craft_anything_ai::KeyStore::system(), &providers);
-                engine.session().ext.insert(Arc::new(keys));
             }
             let mut opts = craft_anything_mcp::ServerOptions::from_env();
             // Share target metadata without reading original files in Clean room.

@@ -77,11 +77,6 @@ pub struct BriefCx<'a> {
     pub ghidra: bool,
     /// The game engine's editor for engine stacks.
     pub editor: Option<&'a Path>,
-    /// An asset provider's key is set up; assets are offered only if the project also allows them
-    /// (`Manifest::generate_assets`).
-    pub assets: bool,
-    /// The picture model chosen in Settings (an asset-table id); `None` = the table's default.
-    pub image_model: Option<&'a str>,
     /// The builder can look at pictures (an agent app opens them with its Read tool). One that
     /// can't (the API loop) is never sent to open a screenshot; it's told what to use instead.
     pub sees_pictures: bool,

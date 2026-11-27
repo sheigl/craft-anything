@@ -163,28 +163,6 @@ pub fn specs() -> Vec<ToolSpec> {
             input_schema: schema_of::<FinishParams>,
             run: project_build_finish,
         },
-        ToolSpec {
-            id: "project_assets_budget",
-            title: "Set a project's asset budget",
-            summary: "Set what a project may spend on generated pictures and 3D models (US dollars), or read it with no amount. Shows what's been spent so far.",
-            beginner: "Changes how much a project may spend on generated art.",
-            toolset: Toolset::Projects,
-            effects: Effects::WRITES_FILESYSTEM,
-            requires: Requires::Nothing,
-            input_schema: schema_of::<BudgetParams>,
-            run: project_assets_budget,
-        },
-        ToolSpec {
-            id: "project_assets_allow",
-            title: "Let a project generate assets",
-            summary: "Turn on or off whether the builder may generate pictures and 3D models for a project (paid per asset from its asset budget, and only with an asset provider's key), or read it with no value. Off until the person turns it on.",
-            beginner: "Chooses whether your game may get generated pictures and 3D models.",
-            toolset: Toolset::Projects,
-            effects: Effects::WRITES_FILESYSTEM,
-            requires: Requires::Nothing,
-            input_schema: schema_of::<AllowAssetsParams>,
-            run: project_assets_allow,
-        },
     ]
 }
 
@@ -256,47 +234,6 @@ fn project_delete(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
     let kept = ws.manifest.app_in_root || !ws.manifest.start_files.is_empty();
     ws.delete()?;
     Ok(ToolOutput::Value(json!({"deleted": p.project, "your_files_kept": kept})))
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct BudgetParams {
-    /// The project's folder.
-    pub project: PathBuf,
-    /// The new budget in US dollars (0 to 10 000); leave out to only read it.
-    #[serde(default)]
-    pub budget_usd: Option<f64>,
-}
-
-fn project_assets_budget(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
-    let p: BudgetParams = parse_params(params)?;
-    let mut ws = open(&p.project)?;
-    if let Some(b) = p.budget_usd {
-        if !b.is_finite() || !(0.0..=10_000.0).contains(&b) {
-            return Err(ToolError::invalid("budget_usd must be between 0 and 10000."));
-        }
-        ws.set_person(|m| m.asset_budget_usd = b)?;
-    }
-    Ok(ToolOutput::Value(json!({"budget_usd": ws.manifest.asset_budget_usd, "spent_usd": ws.assets_spent()})))
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct AllowAssetsParams {
-    /// The project's folder.
-    pub project: PathBuf,
-    /// true lets the builder generate assets, false stops it; leave out to only read it.
-    #[serde(default)]
-    pub allow: Option<bool>,
-}
-
-fn project_assets_allow(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
-    let p: AllowAssetsParams = parse_params(params)?;
-    let mut ws = open(&p.project)?;
-    if let Some(allow) = p.allow {
-        ws.set_person(|m| m.generate_assets = allow)?;
-    }
-    Ok(ToolOutput::Value(json!({"generate_assets": ws.manifest.generate_assets})))
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -746,7 +683,7 @@ mod tests {
         let show = || e.call("project_show", json!({"project": ws.root}), CallOptions::new(Caller::Cli)).unwrap().to_json()["result"].clone();
 
         let none = show();
-        assert_eq!((none["usage_unreadable"].clone(), none["usage"]["cost_usd"].clone()), (json!(false), json!(0.0)), "{none}");
+        assert_eq!((none["usage_unreadable"].clone(), none["usage"]["input_tokens"].clone()), (json!(false), json!(0)), "{none}");
         assert!(none.get("usage_note").is_none());
 
         std::fs::write(ws.root.join(USAGE_FILE), b"{ not json").unwrap();
@@ -757,23 +694,9 @@ mod tests {
         let list = e.call("project_list", json!({"projects_dir": d.path()}), CallOptions::new(Caller::Cli)).unwrap().to_json();
         assert_eq!(list["result"]["projects"][0]["usage_unreadable"], true);
 
-        std::fs::write(ws.root.join(USAGE_FILE), br#"{"version":1,"cost_usd":2.5,"priced":true}"#).unwrap();
+        std::fs::write(ws.root.join(USAGE_FILE), br#"{"version":1,"input_tokens":2500,"output_tokens":900}"#).unwrap();
         let known = show();
-        assert_eq!((known["usage_unreadable"].clone(), known["usage"]["cost_usd"].clone()), (json!(false), json!(2.5)), "{known}");
-    }
-
-    #[test]
-    fn a_projects_asset_budget_is_read_and_set() {
-        let d = tempfile::tempdir().unwrap();
-        let ws = Workspace::create(d.path(), "Game", "A game", TargetRef::None).unwrap();
-        let e = Engine::new(crate::testing::session());
-        let call = |p: Value| e.call("project_assets_budget", p, CallOptions::new(Caller::Cli)).map(|o| o.to_json()["result"].clone());
-        assert_eq!(call(json!({"project": ws.root})).unwrap()["budget_usd"], 5.0);
-        assert_eq!(call(json!({"project": ws.root, "budget_usd": 12.5})).unwrap()["budget_usd"], 12.5);
-        assert_eq!(Workspace::open(&ws.root).unwrap().manifest.asset_budget_usd, 12.5);
-        assert!(call(json!({"project": ws.root, "budget_usd": -1})).is_err());
-        // #1825: a model wrote the number as text; it is read as the number it is, not refused.
-        assert_eq!(call(json!({"project": ws.root, "budget_usd": "7.5"})).unwrap()["budget_usd"], 7.5);
+        assert_eq!((known["usage_unreadable"].clone(), known["usage"]["input_tokens"].clone()), (json!(false), json!(2500)), "{known}");
     }
 
     /// #504: the plan card is folded by a tool too (the app's button calls it), and says whether
@@ -790,19 +713,6 @@ mod tests {
         assert_eq!(fold().unwrap(), true);
         assert!(visible_plan(&crate::feed::load(&ws)).is_none());
         assert_eq!(fold().unwrap(), false, "already folded");
-    }
-
-    #[test]
-    fn a_project_generates_assets_only_once_allowed() {
-        let d = tempfile::tempdir().unwrap();
-        let ws = Workspace::create(d.path(), "Game", "A game", TargetRef::None).unwrap();
-        let e = Engine::new(crate::testing::session());
-        let call = |p: Value| e.call("project_assets_allow", p, CallOptions::new(Caller::Cli)).map(|o| o.to_json()["result"].clone());
-        assert_eq!(call(json!({"project": ws.root})).unwrap()["generate_assets"], false, "off until the person turns it on");
-        assert_eq!(call(json!({"project": ws.root, "allow": true})).unwrap()["generate_assets"], true);
-        assert!(Workspace::open(&ws.root).unwrap().manifest.generate_assets, "saved with the project");
-        assert_eq!(call(json!({"project": ws.root, "allow": false})).unwrap()["generate_assets"], false);
-        assert!(call(json!({"project": ws.root, "allow": "yes"})).is_err());
     }
 
     #[test]

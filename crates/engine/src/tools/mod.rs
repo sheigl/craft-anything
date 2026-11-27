@@ -74,7 +74,6 @@ pub mod site_sign_in;
 pub mod standin_tools;
 pub mod window_tools;
 // Asking the person a question, and approving a coding agent's actions, through the inbox.
-pub mod asset_tools;
 pub mod interaction_tools;
 pub mod project_tools;
 // Pinned builds: kept copies of a project's build, and what they started.
@@ -135,7 +134,6 @@ pub fn all() -> Vec<crate::ToolSpec> {
     v.extend(setup_tools::specs());
     v.extend(build_tools::specs());
     v.extend(window_tools::specs());
-    v.extend(asset_tools::specs());
     v.extend(electron_runtime_tools::specs());
     v.extend(web_runtime_tools::specs());
     v.extend(application_tools::specs());

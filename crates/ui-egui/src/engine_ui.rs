@@ -1,22 +1,19 @@
 //! Game engines in the UI: the "Build with" choice on Make, the step-by-step "Get Unity / Unreal /
-//! Godot" dialog, the engines list in Settings, and the download progress shown everywhere. Also a
-//! game's generated-assets switch and the fal.ai key it needs.
+//! Godot" dialog, the engines list in Settings, and the download progress shown everywhere.
 //!
 //! Craft Anything downloads only what it can check (Godot against its official checksums; Unity
 //! Hub and the Epic Games Launcher against their vendors' signatures). Sign-in, licences and the
 //! engines themselves stay in the vendors' own apps, with the person.
 
 use crate::i18n::{tr, trf};
-use crate::state::{MakeDraft, Modal, Screen};
+use crate::state::{MakeDraft, Modal};
 use crate::theme::{self, Tokens};
 use crate::{CraftApp, Done, icons, widgets};
 use craft_anything_ai::rebuild::KindRegistry;
 use craft_anything_engine::{CallOptions, Caller};
-use craft_anything_engines::assets::{AssetProvider, AssetProviders, fal};
 use craft_anything_engines::game::{self, Builder, Inventory};
 use craft_anything_engines::ghidra::{self, get};
 use egui::{RichText, Ui, Vec2};
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -378,238 +375,6 @@ pub fn ghidra_status(app: &mut CraftApp, ui: &mut Ui) {
             widgets::pill(ui, "Not installed", t.warning, t.raised);
             if widgets::secondary(ui, Some("download"), "Get Ghidra").clicked() {
                 app.state.modal = Some(Modal::Ghidra);
-            }
-        });
-    }
-}
-
-/// Which asset providers have a key stored, by id.
-fn stored_keys(hub: &craft_anything_ai::AiHub) -> BTreeMap<String, bool> {
-    let all = AssetProviders::built_in();
-    all.ids().into_iter().map(|id| (id.to_string(), hub.has_asset_key(&all, id))).collect()
-}
-
-impl CraftApp {
-    /// Find out which asset providers have a key set up (in the background: the keychain can be slow).
-    pub fn check_asset_keys(&mut self) {
-        if self.headless {
-            return;
-        }
-        let hub = self.hub.clone();
-        self.jobs.spawn("Check the asset keys", false, move |_| Ok(Done::AssetKeys(stored_keys(&hub))));
-    }
-
-    /// Whether a fal.ai key is set up: it makes the generated pictures and models.
-    pub fn fal_key(&self) -> Option<bool> {
-        self.asset_keys.as_ref().map(|k| k.get(fal::ID).copied().unwrap_or(false))
-    }
-
-    /// Save an asset provider's key in the system keychain.
-    pub fn save_asset_key(&mut self, provider: String, key: String) {
-        let hub = self.hub.clone();
-        self.jobs.spawn(tr("Save the key"), true, move |_| {
-            hub.set_asset_key(&provider, &key).map_err(|e| e.message)?;
-            hub.refresh_loaded_asset_keys();
-            Ok(Done::AssetKeys(stored_keys(&hub)))
-        });
-    }
-
-    pub fn remove_asset_key(&mut self, provider: String) {
-        let hub = self.hub.clone();
-        self.jobs.spawn(tr("Forget the key"), true, move |_| {
-            hub.remove_asset_key(&provider).map_err(|e| e.message)?;
-            hub.refresh_loaded_asset_keys();
-            Ok(Done::AssetKeys(stored_keys(&hub)))
-        });
-    }
-
-    /// Let the builder generate pictures and 3D models, or not: for the open project on its screen
-    /// (through the project_assets_allow tool), else for the game being set up on Make. Turning it
-    /// on without a fal.ai key asks for one.
-    pub fn set_generate_assets(&mut self, on: bool) {
-        let project = self.workspace.as_ref().filter(|_| self.state.screen == Screen::Project).map(|w| w.root.clone());
-        match project {
-            Some(root) => {
-                let title = tr(if on { "Allow generated assets" } else { "Stop generated assets" });
-                self.act("project_assets_allow", serde_json::json!({"project": root, "allow": on}), title);
-            }
-            None => self.state.make.generate_assets = on,
-        }
-        if on && self.fal_key() == Some(false) {
-            self.state.modal = Some(Modal::Assets);
-        }
-    }
-}
-
-/// A provider's key field and its Save button; returns the key when Save is pressed.
-fn key_field(app: &mut CraftApp, ui: &mut Ui, provider: &dyn AssetProvider, save: &str) -> Option<String> {
-    let t = Tokens::get(ui.ctx());
-    let mut out = None;
-    let frame = widgets::text_field_frame_compact(&t);
-    let margin = frame.total_margin().sum().x;
-    let available = ui.available_width();
-    let width = (available - margin).clamp(0.0, 320.0);
-    let size = theme::ControlSize::Medium;
-    let button_width = widgets::label_galley(ui, &tr(save), size.text(), t.text).size().x + 2.0 * size.pad_x();
-    // TextEdit's desired width includes its frame; don't count those margins twice.
-    let narrow = width + ui.spacing().item_spacing.x + button_width > available;
-    let add = |ui: &mut Ui| {
-        let key = app.key_inputs.entry(provider.id().into()).or_default();
-        let r = ui.add(
-            egui::TextEdit::singleline(key)
-                .password(true)
-                .hint_text(trf("Paste your {name} key", &[("name", provider.name())]))
-                .desired_width(width)
-                .frame(frame),
-        );
-        widgets::named(r, &trf("{name} key", &[("name", provider.name())]));
-        let k = key.trim().to_string();
-        if widgets::primary_icon(ui, None, save, !k.is_empty()).clicked() && !k.is_empty() {
-            key.clear();
-            out = Some(k);
-        }
-    };
-    if narrow {
-        ui.vertical(add);
-    } else {
-        ui.horizontal(add);
-    }
-    out
-}
-
-/// The game's "Generate custom pictures and models" switch and what they cost. It works while the
-/// project builds: a run keeps the person's choice when it saves, and the asset tools read it each time.
-pub fn assets_toggle(app: &mut CraftApp, ui: &mut Ui, mut on: bool) {
-    let t = Tokens::get(ui.ctx());
-    if widgets::toggle(ui, &mut on, "Generate custom pictures and models").changed() {
-        app.set_generate_assets(on);
-    }
-    let no_key = on && app.fal_key() == Some(false);
-    let note = if no_key {
-        tr("Needs a fal.ai key. Until then the game is built without them.")
-    } else {
-        let p = AssetPrices::of(app);
-        trf(
-            "Made with fal.ai and paid from your account: {model} a 3D model, {picture} a picture. Off, the game is built without them.",
-            &[("model", &p.model), ("picture", &p.picture)],
-        )
-    };
-    let ink = if no_key { t.warning } else { t.text_faint };
-    ui.add(egui::Label::new(RichText::new(note).color(ink).size(theme::CAPTION).line_height(Some(theme::leading(theme::CAPTION)))).wrap());
-    if no_key && widgets::link(ui, "Add a fal.ai key").clicked() {
-        app.state.modal = Some(Modal::Assets);
-    }
-}
-
-/// Asks for a fal.ai key when generated assets are turned on without one.
-pub fn assets_modal(app: &mut CraftApp, ui: &mut Ui, close: &mut bool) {
-    let t = Tokens::get(ui.ctx());
-    ui.set_width(520.0);
-    ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(Vec2::splat(48.0), egui::Sense::hover());
-        ui.painter().rect_filled(rect, t.radius, t.accent_soft);
-        icons::paint(ui, rect, "boxes", theme::icon::XL, t.accent_ink);
-        ui.vertical(|ui| {
-            ui.label(theme::heading(tr("Your fal.ai key"), theme::SECTION));
-            ui.label(RichText::new(tr("Generated pictures and 3D models are made with fal.ai.")).color(t.text_dim));
-        });
-    });
-    ui.add_space(theme::space::MD);
-    ui.add(
-        egui::Label::new(
-            RichText::new({
-                let p = AssetPrices::of(app);
-                trf(
-                    "The builder makes the game's 3D models and textures from descriptions of original designs, paid from your fal.ai account. Models are low-poly so the game runs fast. A textured model costs {model} and a picture {picture}. Each project has a {budget} budget, and you're asked before it goes over. The key is kept in your system keychain.",
-                    &[("model", &p.model), ("picture", &p.picture), ("budget", &p.budget)],
-                )
-            })
-            .size(theme::BODY),
-        )
-        .wrap(),
-    );
-    ui.add_space(theme::space::MD);
-    let fal = fal::Fal::default();
-    keys_link(ui, &fal);
-    ui.add_space(theme::space::SM);
-    if let Some(key) = key_field(app, ui, &fal, "Save") {
-        *close = true;
-        app.save_asset_key(fal.id().into(), key);
-    }
-    ui.add_space(theme::space::LG);
-    if widgets::secondary(ui, None, "Not now").clicked() {
-        *close = true;
-        app.set_generate_assets(false);
-    }
-}
-
-/// Prices for the text about generated art, from the asset table and Settings.
-struct AssetPrices {
-    /// A textured 3D model ("about $0.53").
-    model: String,
-    /// A square picture with the chosen picture model.
-    picture: String,
-    /// A new project's budget ("$5.00").
-    budget: String,
-}
-
-impl AssetPrices {
-    fn of(app: &CraftApp) -> AssetPrices {
-        use crate::usage::asset_cost_words;
-        use craft_anything_engines::assets::{Catalogue, Shape, usd};
-        let table = Catalogue::built_in();
-        let picture =
-            table.image_model(app.settings.assets.image_model.as_deref()).or_else(|_| table.image_model(None)).map(|m| m.cost(Shape::Square)).unwrap_or(0.0);
-        let model = table.model_3d(None).map(|m| m.cost(true)).unwrap_or(0.0) + picture;
-        AssetPrices { model: asset_cost_words(model), picture: asset_cost_words(picture), budget: tr(&usd(app.settings.assets.budget())) }
-    }
-}
-
-/// "Get a key at …" for a provider that says where.
-fn keys_link(ui: &mut Ui, provider: &dyn AssetProvider) {
-    if let Some(page) = provider.keys_page()
-        && widgets::link(ui, &trf("Get a key at {name}", &[("name", provider.name())])).clicked()
-    {
-        ui.ctx().open_url(egui::OpenUrl::new_tab(page));
-    }
-}
-
-/// Settings → AI: each asset provider's key for game assets.
-pub fn assets_settings(app: &mut CraftApp, ui: &mut Ui) {
-    let t = Tokens::get(ui.ctx());
-    ui.label(RichText::new(tr("Game assets")).font(theme::medium(theme::SMALL)));
-    ui.add(
-        egui::Label::new(
-            RichText::new({
-                let p = AssetPrices::of(app);
-                trf(
-                    "Lets the builder make realistic 3D models and textures for games, {model} a model, with a {budget} budget per project.",
-                    &[("model", &p.model), ("budget", &p.budget)],
-                )
-            })
-            .color(t.text_faint)
-            .size(theme::CAPTION),
-        )
-        .wrap(),
-    );
-    let all = AssetProviders::built_in();
-    for provider in all.ids().into_iter().filter_map(|id| all.get(id)) {
-        ui.add_space(theme::space::SM);
-        ui.label(RichText::new(provider.name()).size(theme::SMALL));
-        let stored = app.asset_keys.as_ref().and_then(|k| k.get(provider.id()).copied());
-        ui.push_id(provider.id(), |ui| {
-            if stored == Some(true) {
-                ui.horizontal(|ui| {
-                    widgets::pill(ui, "Key saved", t.success, t.raised);
-                    if widgets::secondary(ui, None, "Remove").clicked() {
-                        app.remove_asset_key(provider.id().into());
-                    }
-                });
-            } else {
-                if let Some(key) = key_field(app, ui, provider.as_ref(), "Save") {
-                    app.save_asset_key(provider.id().into(), key);
-                }
-                keys_link(ui, provider.as_ref());
             }
         });
     }

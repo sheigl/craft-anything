@@ -51,7 +51,6 @@ fn chinese_startup_language_menu_and_saved_selection() {
         assert_eq!(i18n::trf("Opened {name}", &[("name", "sample.exe")]), translated_open);
         assert_eq!(i18n::tr("A deliberately uncatalogued message"), "A deliberately uncatalogued message");
         assert_eq!(i18n::trf("Uncatalogued {name}", &[("name", "sample.exe")]), "Uncatalogued sample.exe");
-        assert_eq!(craft_anything_ui_egui::usage::asset_cost_words(0.0031), if initial == "zh-hans" { "低于 $0.01" } else { "低於 $0.01" });
         let kinds = craft_anything_ai::rebuild::KindRegistry::built_in();
         for (suggestion, expected) in [("A website for my bakery", "website"), ("A simple snake game", "game")] {
             let translated = i18n::tr(suggestion);
@@ -149,7 +148,7 @@ fn chinese_startup_language_menu_and_saved_selection() {
 
 /// Run alongside the other locale checks in this test, never concurrently with them.
 fn builder_replacement_notices(dir: &Path) {
-    use craft_anything_ai::{AiHub, BackendConfig, BackendKind, Detected, KeyStore};
+    use craft_anything_ai::{AiHub, BackendConfig, BackendKind, Detected};
     use std::sync::Arc;
 
     for code in i18n::LANGUAGES.iter().map(|l| l.code).chain(["tr-TR", "unsupported-locale"]) {
@@ -168,24 +167,23 @@ fn builder_replacement_notices(dir: &Path) {
             }
         };
         assert_eq!(
-            craft_anything_ai::rebuild::replaced_builder_notice("Off", "Claude"),
-            "The AI chosen for this project (Off) is turned off or no longer set up. Claude builds instead.",
+            craft_anything_ai::rebuild::replaced_builder_notice("Off", "Local"),
+            "The AI chosen for this project (Off) is turned off or no longer set up. Local builds instead.",
             "{code}: changing the UI language must not change the headless notice",
         );
         h.state_mut().detected = Some(Vec::new());
         h.state_mut().backends.push(BackendConfig {
             name: "Off".into(),
-            kind: BackendKind::Anthropic,
+            kind: BackendKind::OpenaiCompatible,
             model: "test-model".into(),
             base_url: None,
-            ssh_host: None,
             enabled: false,
         });
 
         // Disabled and removed choices retain both names, including Unicode and punctuation.
         for saved in ["Off", "Gone", "Önceki AI (özel)", "{used}", "{saved}"] {
-            assert_eq!(h.state_mut().builder_backend(Some(saved)).as_deref(), Some("Claude"));
-            assert_eq!(h.state().state.toasts.last(), Some(&(notice(saved, "Claude"), false)), "{code}");
+            assert_eq!(h.state_mut().builder_backend(Some(saved)).as_deref(), Some("Local"));
+            assert_eq!(h.state().state.toasts.last(), Some(&(notice(saved, "Local"), false)), "{code}");
         }
 
         // The Make picker uses the same localised notice and still clears its stale choice.
@@ -193,11 +191,11 @@ fn builder_replacement_notices(dir: &Path) {
         h.state_mut().state.make.ai = Some("Off".into());
         h.run_steps(3);
         assert!(h.state().state.make.ai.is_none());
-        h.get_by_label(&notice("Off", "Claude"));
+        h.get_by_label(&notice("Off", "Local"));
 
         h.state_mut().state.toasts.clear();
-        for wanted in [Some("Claude"), None, Some("")] {
-            assert_eq!(h.state_mut().builder_backend(wanted).as_deref(), Some("Claude"));
+        for wanted in [Some("Local"), None, Some("")] {
+            assert_eq!(h.state_mut().builder_backend(wanted).as_deref(), Some("Local"));
             assert!(h.state().state.toasts.is_empty(), "{code}: no replacement");
         }
         h.state_mut().backends.clear();
@@ -209,18 +207,16 @@ fn builder_replacement_notices(dir: &Path) {
             suggestion: BackendConfig {
                 name: "Yeni AI {saved} {used}".into(),
                 kind: BackendKind::AgentCli,
-                model: "claude-code".into(),
+                model: "opencode".into(),
                 base_url: None,
-                ssh_host: None,
                 enabled: true,
             },
             reason: "Fixture".into(),
-            needs_key: false,
         }]);
         let hub = h.state().hub.clone();
         let blocked = dir.join("blocked");
         std::fs::write(&blocked, "a file, not a settings folder").unwrap();
-        h.state_mut().hub = Arc::new(AiHub::with_stores(h.state().engine.clone(), blocked.join("config.toml"), KeyStore::file_only(dir.join("keys.toml"))));
+        h.state_mut().hub = Arc::new(AiHub::with_stores(h.state().engine.clone(), blocked.join("config.toml")));
         assert!(h.state_mut().builder_backend(Some("Off")).is_none());
         assert!(!h.state().backends.iter().any(|b| b.name == "Yeni AI {saved} {used}"));
         assert!(!h.state().state.toasts.is_empty());
@@ -232,7 +228,7 @@ fn builder_replacement_notices(dir: &Path) {
 
         // Deliver the same worker response as Just ask, with deliberately unrelated English
         // wording: the UI must use the structured names, never parse the headless sentence.
-        for (saved, used) in [("Off", "Claude"), ("Önceki {used}", "Yeni {saved} {used}")] {
+        for (saved, used) in [("Off", "Local"), ("Önceki {used}", "Yeni {saved} {used}")] {
             h.state_mut().state.toasts.clear();
             let result = serde_json::json!({
                 "project": dir,

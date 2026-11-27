@@ -41,14 +41,7 @@ impl Conversation for NotesDuringPoll {
             }
             return vec![AgentEvent::TextDelta { text: "Finished the edit".into() }];
         }
-        vec![AgentEvent::TurnDone {
-            backend: "scripted".into(),
-            input_tokens: 0,
-            output_tokens: 0,
-            tokens_unknown: false,
-            cost_usd: None,
-            cost_is_estimate: false,
-        }]
+        vec![AgentEvent::TurnDone { backend: "scripted".into(), input_tokens: 0, output_tokens: 0, tokens_unknown: false }]
     }
 
     fn answer_consent(&mut self, _: &str, _: bool) {}
@@ -152,7 +145,6 @@ fn consumed_note_progress_errors_preserve_the_completed_turn() {
                 kind: BackendKind::OpenaiCompatible,
                 model: "scripted".into(),
                 base_url: None,
-                ssh_host: None,
                 enabled: true,
             },
             options: Default::default(),
@@ -259,7 +251,6 @@ fn consumed_note_resets_survive_failed_and_cancelled_turns() {
                         kind: BackendKind::OpenaiCompatible,
                         model: "scripted".into(),
                         base_url: None,
-                        ssh_host: None,
                         enabled: true,
                     },
                     options: Default::default(),
@@ -371,14 +362,7 @@ fn what_a_tool_says_reaches_the_feed_while_it_holds_the_session() {
             self.seen |= self.events.try_iter().any(|e| matches!(e, RunEvent::Step { text, .. } if text.starts_with("Ghidra is decompiling")));
             if self.seen || self.polls > 100 {
                 self.release.take().map(|r| r.send(()));
-                return vec![AgentEvent::TurnDone {
-                    backend: "scripted".into(),
-                    input_tokens: 0,
-                    output_tokens: 0,
-                    tokens_unknown: false,
-                    cost_usd: None,
-                    cost_is_estimate: false,
-                }];
+                return vec![AgentEvent::TurnDone { backend: "scripted".into(), input_tokens: 0, output_tokens: 0, tokens_unknown: false }];
             }
             Vec::new()
         }
@@ -442,14 +426,7 @@ impl Conversation for LostAfterTakingANote {
 
     fn poll(&mut self) -> Vec<AgentEvent> {
         self.polls += 1;
-        let done = AgentEvent::TurnDone {
-            backend: "scripted".into(),
-            input_tokens: 0,
-            output_tokens: 0,
-            tokens_unknown: false,
-            cost_usd: None,
-            cost_is_estimate: false,
-        };
+        let done = AgentEvent::TurnDone { backend: "scripted".into(), input_tokens: 0, output_tokens: 0, tokens_unknown: false };
         let turn = self.sent.len();
         if (turn, self.polls) == (1, 1) {
             let text = "Make the header red";
@@ -494,7 +471,7 @@ fn a_note_taken_by_a_lost_conversation_goes_to_the_new_one() {
     for (fresh, lost, retryable, carried_by) in cases {
         let dir = tempfile::tempdir().unwrap();
         let mut ws = Workspace::create(dir.path(), "Lost notes", "Build an app", TargetRef::None).unwrap();
-        let asked = AskedQuestion::new("Which header?".into(), "The top one".into(), false, "scripted".into(), None, 0);
+        let asked = AskedQuestion::new("Which header?".into(), "The top one".into(), false, "scripted".into(), 0);
         craft_anything_engine::questions::add(&ws, asked.clone()).unwrap();
         let mut worker = check_worker(&ws, false);
         let notes_dir = notes::notes_dir(&ws.inbox_dir());

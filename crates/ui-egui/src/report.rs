@@ -100,7 +100,7 @@ mod tests {
     fn report_has_questions_answers_and_permissions() {
         let chat = vec![
             ChatItem::User("What does it do?".into()),
-            ChatItem::Assistant { text: "It adds numbers.".into(), backend: Some("Claude".into()), streaming: false },
+            ChatItem::Assistant { text: "It adds numbers.".into(), backend: Some("Local".into()), streaming: false },
             ChatItem::Consent {
                 call_id: "1".into(),
                 tool: "run".into(),

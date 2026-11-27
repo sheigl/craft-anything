@@ -32,7 +32,7 @@ pub struct Asked {
 impl From<AskedQuestion> for Asked {
     /// One kept from before, folded away.
     fn from(a: AskedQuestion) -> Self {
-        let answer = Answer { text: a.answer, from_session: a.from_session, backend: a.backend, cost_usd: a.cost_usd };
+        let answer = Answer { text: a.answer, from_session: a.from_session, backend: a.backend };
         Asked { question: a.question, answer: Some(Ok(answer)), after: a.after, collapsed: true, reveal: false }
     }
 }
@@ -43,7 +43,6 @@ pub struct Answer {
     /// From a copy of the builder's own session (it remembers the build).
     pub from_session: bool,
     pub backend: String,
-    pub cost_usd: Option<f64>,
 }
 
 /// The question in `text` when it's one: the switch is on "Just ask", or it starts with `/btw`.
@@ -103,7 +102,6 @@ impl CraftApp {
                     text: a["answer"].as_str().unwrap_or_default().to_string(),
                     from_session: a["from"].as_str() == Some("builders_session"),
                     backend: a["backend"].as_str().unwrap_or_default().to_string(),
-                    cost_usd: a["cost_usd"].as_f64(),
                 };
                 if let Some(slot) = self.waiting_question(&root, Some(q)) {
                     slot.answer = Some(Ok(answer));
@@ -169,9 +167,8 @@ pub fn card(ui: &mut Ui, a: &mut Asked, glossary: bool) {
                 chat::rich_text(ui, &ans.text, glossary);
                 ui.add_space(theme::space::XS);
                 let from = if ans.from_session { tr("from the builder's own memory of the build") } else { tr("from the project's files") };
-                let cost = ans.cost_usd.map(|c| format!(" · ${c:.2}")).unwrap_or_default();
                 ui.label(
-                    RichText::new(format!("{} {} · {}{cost}", tr("Just a question: nothing was changed. Answered by"), ans.backend, from))
+                    RichText::new(format!("{} {} · {}", tr("Just a question: nothing was changed. Answered by"), ans.backend, from))
                         .color(t.text_faint)
                         .size(theme::SMALL),
                 );
@@ -230,12 +227,12 @@ mod tests {
             "answered": {
                 "answer": "In app.",
                 "from": "the_files",
-                "backend": "Claude",
-                "builder_notice": "The AI chosen for this project (Off) is turned off or no longer set up. Claude builds instead."
+                "backend": "Local",
+                "builder_notice": "The AI chosen for this project (Off) is turned off or no longer set up. Local builds instead."
             },
             "not_kept": null
         })));
-        assert!(app.state.toasts.iter().any(|(t, err)| !*err && t.contains("Off") && t.contains("Claude")), "{:?}", app.state.toasts);
+        assert!(app.state.toasts.iter().any(|(t, err)| !*err && t.contains("Off") && t.contains("Local")), "{:?}", app.state.toasts);
     }
 
     #[test]

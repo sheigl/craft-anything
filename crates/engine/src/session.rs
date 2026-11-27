@@ -134,17 +134,12 @@ impl Session {
     }
 
     /// Take on what the person changes in the app while this session works: settings and what
-    /// they've allowed for this project. Asset keys are shared by the engines themselves
-    /// ([`crate::Engine::load_asset_keys`]). Not the mode: a Clean room run that took on Deep mode
+    /// they've allowed for this project. Not the mode: a Clean room run that took on Deep mode
     /// would read inside the original for a build recorded as Clean room.
     pub fn follow(&mut self, app: &Session) {
-        use craft_anything_engines::assets::AssetProviders;
         self.settings.clone_from(&app.settings);
         if let Some(plugins) = app.ext.get::<crate::plugins::Plugins>() {
             self.ext.insert(plugins);
-        }
-        if let Some(providers) = app.ext.get::<AssetProviders>() {
-            self.ext.insert(providers);
         }
         if let (Some(mine), Some(theirs)) = (self.project.as_mut(), app.project.as_ref())
             && mine.root == theirs.root

@@ -2,7 +2,7 @@
 //!
 //! In Clean room (Deep mode off) nothing reads a target's code, files or page source. Only the
 //! tools in [`TOOLS`] run. They touch no target at all (the session, evidence and open questions,
-//! projects, settings, engines, the builder's own project, generated assets), or they watch from
+//! projects, settings, engines, the builder's own project), or they watch from
 //! outside, as a visitor or a user would: a website's screenshots and visible layout, a picture of
 //! a window, the controls on its screen, a recorded run, a phone's screen. Every other tool, a
 //! plugin's included, needs Deep mode, so a new tool is Deep-only until it's added here.
@@ -38,14 +38,6 @@ pub const TOOLS: &[&str] = &[
     "core_journal_read",
     "core_report_save",
     "core_report_write",
-    // Generated pictures and models, and the keys that pay for them.
-    "assets_image_generate",
-    "assets_model_generate",
-    "assets_key_set",
-    "assets_key_remove",
-    "assets_key_status",
-    "ai_model_options_show",
-    "ai_model_options_set",
     // Projects and the rebuild run.
     "project_list",
     "project_show",
@@ -53,8 +45,6 @@ pub const TOOLS: &[&str] = &[
     "project_play",
     "project_preview",
     "project_open_folder",
-    "project_assets_budget",
-    "project_assets_allow",
     "project_rename",
     "project_duplicate",
     "project_delete",
@@ -175,7 +165,7 @@ mod tests {
     #[test]
     fn every_engine_tool_in_the_table_exists_and_none_is_listed_twice() {
         let r = crate::Registry::with_all_tools();
-        let higher_layers = ["rebuild_", "assets_key_", "ai_", "setup_", "project_builder_"];
+        let higher_layers = ["rebuild_", "ai_", "setup_", "project_builder_"];
         for id in TOOLS {
             assert!(r.get(id).is_some() || higher_layers.iter().any(|p| id.starts_with(p)), "{id} isn't a tool");
             assert_eq!(TOOLS.iter().filter(|t| *t == id).count(), 1, "{id} is listed twice");

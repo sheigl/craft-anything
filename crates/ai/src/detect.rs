@@ -1,6 +1,5 @@
-//! Find AI that's ready to use on this machine: env keys, local servers (also those set up in
-//! OpenCode), agent CLIs, ssh hosts. Probes run in parallel and the whole scan is bounded (about a
-//! second).
+//! Find AI that's ready to use on this machine: local servers (also those set up in OpenCode) and
+//! agent CLIs. Probes run in parallel and the whole scan is bounded (about a second).
 
 use crate::openai::{LOCAL_SERVERS, OpenAi};
 use crate::{BackendConfig, BackendKind, Detected};
@@ -16,78 +15,8 @@ pub const PROBE: Duration = Duration::from_millis(300);
 pub const TOTAL: Duration = Duration::from_millis(1500);
 
 fn cfg(name: &str, kind: BackendKind, model: &str) -> BackendConfig {
-    BackendConfig { name: name.into(), kind, model: model.into(), base_url: None, ssh_host: None, enabled: true }
+    BackendConfig { name: name.into(), kind, model: model.into(), base_url: None, enabled: true }
 }
-
-fn cfg_at(name: &str, kind: BackendKind, model: &str, base: &str) -> BackendConfig {
-    BackendConfig { base_url: Some(base.into()), ..cfg(name, kind, model) }
-}
-
-/// Environment keys that are set.
-pub fn env_keys(get: impl Fn(&str) -> Option<String>) -> Vec<Detected> {
-    let mut out = Vec::new();
-    for (var, name, kind, model) in [
-        ("ANTHROPIC_API_KEY", "Claude", BackendKind::Anthropic, crate::anthropic::DEFAULT_MODEL),
-        ("OPENAI_API_KEY", "OpenAI", BackendKind::Openai, crate::openai::OPENAI_DEFAULT_MODEL),
-        ("OPENROUTER_API_KEY", "OpenRouter", BackendKind::Openrouter, crate::openai::OPENROUTER_DEFAULT_MODEL),
-    ] {
-        if get(var).is_some_and(|v| !v.trim().is_empty()) {
-            out.push(Detected { suggestion: cfg(name, kind, model), reason: format!("Found {var} in your environment"), needs_key: false });
-        }
-    }
-    // Hosted APIs we know by name. Offered only when their key is already set, like OpenAI and
-    // Anthropic, so a paid service is never advertised to someone who has no key for it.
-    for p in crate::providers::PROVIDERS {
-        if let Some(var) = p.key_names().find(|var| get(var).is_some_and(|v| !v.trim().is_empty())) {
-            out.push(Detected {
-                suggestion: cfg_at(p.name, p.kind, p.default_model, p.base_url),
-                reason: format!("Found {var} in your environment"),
-                needs_key: false,
-            });
-        }
-    }
-    // A Google AI Studio key is free and the easiest one to get (#646): always offered, found or pasted.
-    let gemini = get("GEMINI_API_KEY").is_some_and(|v| !v.trim().is_empty());
-    out.push(Detected {
-        suggestion: cfg(GEMINI_NAME, BackendKind::Gemini, crate::openai::GEMINI_DEFAULT_MODEL),
-        reason: if gemini {
-            "Found GEMINI_API_KEY in your environment".into()
-        } else {
-            "Gemini: paste a free key from Google AI Studio (aistudio.google.com/apikey)".into()
-        },
-        needs_key: !gemini,
-    });
-    // Kimi K3.1 Pro builds through OpenRouter: with its key found, or one the person pastes.
-    let found = get("OPENROUTER_API_KEY").is_some_and(|v| !v.trim().is_empty());
-    out.push(Detected {
-        suggestion: cfg(KIMI_NAME, BackendKind::Openrouter, crate::openai::KIMI_K3_1),
-        reason: if found {
-            "Kimi K3.1 Pro through OpenRouter, with the OPENROUTER_API_KEY in your environment".into()
-        } else {
-            "Kimi K3.1 Pro through OpenRouter: paste your OpenRouter key (it starts with sk-or-)".into()
-        },
-        needs_key: !found,
-    });
-    // OpenCode Go: a paid subscription, so it is offered only when its key is already set. Gemini
-    // and Kimi are offered keyless because they are general model APIs.
-    let go = ["OPENCODEGO_API_KEY", "OPENCODE_GO_API_KEY"].iter().any(|v| get(v).is_some_and(|k| !k.trim().is_empty()));
-    if go {
-        out.push(Detected {
-            suggestion: cfg_at(OPENCODE_GO_NAME, BackendKind::OpenaiCompatible, crate::openai::OPENCODE_GO_DEFAULT_MODEL, crate::openai::OPENCODE_GO_BASE),
-            reason: "OpenCode Go, with its key in your environment".into(),
-            needs_key: false,
-        });
-    }
-    out
-}
-
-/// The name Kimi K3.1 Pro is added under.
-pub const KIMI_NAME: &str = "Kimi K3.1 Pro (OpenRouter)";
-/// Name given to a Google AI Studio (Gemini API key) backend.
-pub const GEMINI_NAME: &str = "Gemini (Google AI Studio)";
-
-/// The name OpenCode Go is added under.
-pub const OPENCODE_GO_NAME: &str = "OpenCode Go (subscription)";
 
 /// Is something listening at this URL's host:port? (bounded TCP connect)
 pub fn port_open(base_url: &str, timeout: Duration) -> bool {
@@ -154,7 +83,7 @@ pub fn probe_local(label: &str, base: &str) -> Option<Detected> {
     };
     let mut c = cfg(&format!("{label} (local)"), BackendKind::OpenaiCompatible, &model);
     c.base_url = Some(base.to_string());
-    Some(Detected { suggestion: c, reason, needs_key: false })
+    Some(Detected { suggestion: c, reason })
 }
 
 /// Agent CLIs on PATH.
@@ -173,77 +102,9 @@ fn detect_agent_clis(include: impl Fn(&str) -> bool, probe_timeout: Option<Durat
                 Some(limit) => crate::cli_agents::find_program_within(prog, limit),
                 None => crate::cli_agents::find_program(prog),
             };
-            found.map(|p| Detected {
-                suggestion: cfg(display, BackendKind::AgentCli, id),
-                reason: format!("Found {display} at {}", p.display()),
-                needs_key: false,
-            })
+            found.map(|p| Detected { suggestion: cfg(display, BackendKind::AgentCli, id), reason: format!("Found {display} at {}", p.display()) })
         })
         .collect()
-}
-
-/// What a scan found that isn't an AI to use but explains why one is missing.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum DetectHint {
-    /// The Claude desktop app is installed, but not Claude Code, the `claude` command builds run:
-    /// "Claude" installed from its website wasn't found and nothing said why (#259).
-    ClaudeDesktopWithoutCli { app: PathBuf },
-}
-
-impl DetectHint {
-    pub fn message(&self) -> String {
-        match self {
-            Self::ClaudeDesktopWithoutCli { app } => {
-                format!("The Claude desktop app is installed ({}), but Claude Code, the `claude` command-line tool building uses, isn't.", app.display())
-            }
-        }
-    }
-
-    pub fn remediation(&self) -> &'static str {
-        match self {
-            Self::ClaudeDesktopWithoutCli { .. } => "Install Claude Code apart from the desktop app, sign in to it once in a terminal, then look again.",
-        }
-    }
-}
-
-/// Hints for what [`agent_clis`] can't offer.
-pub fn hints() -> Vec<DetectHint> {
-    if crate::cli_agents::find_program("claude").is_some() {
-        return Vec::new();
-    }
-    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
-    let local_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    claude_desktop_app(home.as_deref(), local_data.as_deref()).map(|app| DetectHint::ClaudeDesktopWithoutCli { app }).into_iter().collect()
-}
-
-/// The Claude desktop app's Store package family (name and publisher id), whose folder Windows
-/// makes under `%LOCALAPPDATA%\Packages` for each person it's installed for.
-const CLAUDE_STORE_PACKAGE: &str = "Claude_pzs8sxrjxfjjc";
-
-/// Where the Claude desktop app is, if it's installed. On Windows the Store package leaves a
-/// `claude-desktop` app alias (a link that only `symlink_metadata` can read), or, with its app
-/// aliases turned off, only its package folder; the older installer leaves an `AnthropicClaude`
-/// folder. On macOS it's `Claude.app`. There's no Linux app.
-fn claude_desktop_app(home: Option<&std::path::Path>, local_data: Option<&std::path::Path>) -> Option<PathBuf> {
-    let places: Vec<PathBuf> = if cfg!(windows) {
-        let local_data = local_data.map(PathBuf::from).or_else(|| home.map(|h| h.join("AppData").join("Local")));
-        local_data
-            .into_iter()
-            .flat_map(|d| {
-                [
-                    d.join("Microsoft").join("WindowsApps").join("claude-desktop.exe"),
-                    d.join("AnthropicClaude").join("claude.exe"),
-                    d.join("Packages").join(CLAUDE_STORE_PACKAGE),
-                ]
-            })
-            .collect()
-    } else if cfg!(target_os = "macos") {
-        std::iter::once(PathBuf::from("/Applications/Claude.app")).chain(home.map(|h| h.join("Applications").join("Claude.app"))).collect()
-    } else {
-        Vec::new()
-    };
-    places.into_iter().find(|p| std::fs::symlink_metadata(p).is_ok())
 }
 
 /// The most servers taken from OpenCode's settings.
@@ -278,11 +139,22 @@ pub fn opencode_servers(text: &str) -> Vec<(String, String)> {
 }
 
 /// Name endings kept for local networks, which public DNS never answers.
-const LAN_SUFFIXES: &[&str] = &[".local", ".lan", ".home.arpa", ".internal"];
+/// Suffixes only a network you own can answer: `.local` and `.lan` (mDNS and home routers),
+/// `.home` and `.home.arpa` (home zones), `.internal` (private zones), and `.ts.net`, Tailscale's
+/// MagicDNS name for a device on your own tailnet. A tailnet is your own hardware, not a hosted
+/// service, so its names count as local here.
+const LAN_SUFFIXES: &[&str] = &[".local", ".lan", ".home", ".home.arpa", ".internal", ".ts.net"];
 
-/// An http(s) address on this computer or its local network: a private or loopback IP, or a name
-/// that only a local network can answer (`localhost`, a bare name such as Docker's `ollama`, or a
-/// [`LAN_SUFFIXES`] name). Nothing is looked up.
+/// Whether `ip` is in 100.64.0.0/10, the shared address space (RFC 6598) Tailscale hands out by
+/// default: your own devices, reachable only through your tailnet.
+fn in_tailnet(ip: std::net::Ipv4Addr) -> bool {
+    let [100, second, ..] = ip.octets() else { return false };
+    (64..=127).contains(&second)
+}
+
+/// An http(s) address on this computer or a network you own: a loopback, private, link-local or
+/// tailnet (100.64.0.0/10) address, or a name only a local network can answer (`localhost`, a bare
+/// name such as Docker's `ollama`, or a [`LAN_SUFFIXES`] name). Nothing is looked up.
 pub(crate) fn on_this_network(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("http://").or_else(|| url.strip_prefix("https://")) else { return false };
     let host = rest.split('/').next().unwrap_or_default();
@@ -292,7 +164,7 @@ pub(crate) fn on_this_network(url: &str) -> bool {
         None => host.rsplit_once(':').map_or(host, |(h, _)| h),
     };
     match host.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        Ok(std::net::IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local() || in_tailnet(ip),
         Ok(std::net::IpAddr::V6(ip)) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
         Err(_) => {
             let host = host.to_ascii_lowercase();
@@ -388,7 +260,7 @@ pub fn detect_all() -> Vec<Detected> {
         }
     }
     drop(tx);
-    let mut parts: Vec<(usize, Vec<Detected>)> = vec![(0, env_keys(|v| std::env::var(v).ok()))];
+    let mut parts: Vec<(usize, Vec<Detected>)> = Vec::new();
     while jobs > 0 {
         let left = TOTAL.saturating_sub(start.elapsed());
         match rx.recv_timeout(left) {
@@ -399,28 +271,8 @@ pub fn detect_all() -> Vec<Detected> {
             Err(_) => break,
         }
     }
-    let mut hosts = crate::ssh::ssh_hosts();
-    hosts.truncate(5);
-    let ssh: Vec<Detected> = hosts.into_iter().flat_map(remote_agents).collect();
-    parts.push((100, ssh));
     parts.sort_by_key(|(i, _)| *i);
     parts.into_iter().flat_map(|(_, v)| v).collect()
-}
-
-/// SSH aliases are suggestions, not proof that an agent is installed there.
-fn remote_agents(host: String) -> Vec<Detected> {
-    [("claude-code", "Claude Code"), ("opencode", "OpenCode")]
-        .into_iter()
-        .map(|(id, label)| {
-            let mut c = cfg(&format!("{label} on {host}"), BackendKind::AgentCli, id);
-            c.ssh_host = Some(host.clone());
-            Detected {
-                suggestion: c,
-                reason: format!("SSH host {host} from ~/.ssh/config (adding it checks that {label} is installed there)"),
-                needs_key: false,
-            }
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -429,102 +281,6 @@ mod model_id_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// #259: the desktop app is found where its installers put it, and nothing is made up where
-    /// there's none.
-    #[test]
-    fn the_claude_desktop_app_is_found_where_its_installers_put_it() {
-        let empty = tempfile::tempdir().unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let app = dir.path().join("AnthropicClaude").join("claude.exe");
-        std::fs::create_dir_all(app.parent().unwrap()).unwrap();
-        std::fs::write(&app, b"app").unwrap();
-        let mac = dir.path().join("Applications").join("Claude.app");
-        std::fs::create_dir_all(&mac).unwrap();
-        let found = claude_desktop_app(Some(dir.path()), Some(dir.path()));
-        if cfg!(windows) {
-            assert_eq!(found, Some(app));
-            assert_eq!(claude_desktop_app(Some(empty.path()), Some(empty.path())), None);
-            // The Store package's alias wins over an old install.
-            let alias = dir.path().join("Microsoft").join("WindowsApps").join("claude-desktop.exe");
-            std::fs::create_dir_all(alias.parent().unwrap()).unwrap();
-            std::fs::write(&alias, b"").unwrap();
-            assert_eq!(claude_desktop_app(None, Some(dir.path())), Some(alias));
-            // A Store install whose app aliases are turned off leaves only its package folder.
-            let store = tempfile::tempdir().unwrap();
-            let package = store.path().join("Packages").join(CLAUDE_STORE_PACKAGE);
-            std::fs::create_dir_all(&package).unwrap();
-            assert_eq!(claude_desktop_app(None, Some(store.path())), Some(package));
-        } else if cfg!(target_os = "linux") {
-            assert_eq!(found, None, "there's no Claude desktop app for Linux");
-        }
-        let hint = DetectHint::ClaudeDesktopWithoutCli { app: PathBuf::from("Claude") };
-        assert!(hint.message().contains("desktop app") && hint.message().contains("`claude`"), "{}", hint.message());
-        assert_eq!(serde_json::to_value(&hint).unwrap()["kind"], "claude_desktop_without_cli");
-    }
-
-    /// Non-Git SSH hosts offer both supported agent suggestions without probing the remote computer.
-    #[test]
-    fn ssh_hosts_offer_opencode_as_well_as_claude_code() {
-        let found = remote_agents("test-box".into());
-        assert_eq!(found.iter().map(|d| d.suggestion.model.as_str()).collect::<Vec<_>>(), ["claude-code", "opencode"]);
-        let oc = &found[1].suggestion;
-        assert_eq!(oc.name, "OpenCode on test-box");
-        assert_eq!(oc.ssh_host.as_deref(), Some("test-box"));
-    }
-
-    #[test]
-    fn env_detection() {
-        let d = env_keys(|v| (v == "OPENROUTER_API_KEY").then(|| "k".to_string()));
-        let find = |name: &str| d.iter().find(|x| x.suggestion.name == name).unwrap_or_else(|| panic!("{name} offered"));
-        assert!(find("OpenRouter").reason.contains("OPENROUTER_API_KEY"));
-        // Gemini is always offered; without its key it asks for one.
-        assert!(find(GEMINI_NAME).needs_key);
-        // Kimi K3.1 Pro rides on the OpenRouter key, so it needs none of its own.
-        assert!(!find(KIMI_NAME).needs_key);
-        // A paid subscription is not advertised to someone who has no key for it.
-        assert!(d.iter().all(|x| x.suggestion.name != OPENCODE_GO_NAME));
-        // Without any key, everything that can be pasted is still offered.
-        let none = env_keys(|_| Some("  ".into()));
-        assert!(none.iter().all(|x| x.needs_key));
-        for name in [GEMINI_NAME, KIMI_NAME] {
-            assert!(none.iter().any(|x| x.suggestion.name == name), "{name} offered");
-        }
-    }
-
-    /// OpenCode Go is offered when its key is set, under either of its environment names.
-    #[test]
-    fn opencode_go_is_offered_only_with_its_key() {
-        for var in ["OPENCODEGO_API_KEY", "OPENCODE_GO_API_KEY"] {
-            let d = env_keys(|v| (v == var).then(|| "k".to_string()));
-            let go = d.iter().find(|x| x.suggestion.name == OPENCODE_GO_NAME).expect("OpenCode Go offered");
-            assert!(!go.needs_key);
-            assert_eq!(go.suggestion.base_url.as_deref(), Some(crate::openai::OPENCODE_GO_BASE));
-            assert_eq!(go.suggestion.model.as_str(), crate::openai::OPENCODE_GO_DEFAULT_MODEL);
-        }
-    }
-
-    #[test]
-    fn gemini_key_in_the_environment_is_used() {
-        let d = env_keys(|v| (v == "GEMINI_API_KEY").then(|| "k".to_string()));
-        let g = d.iter().find(|x| x.suggestion.kind == BackendKind::Gemini).expect("Gemini offered");
-        assert!(!g.needs_key && g.reason.contains("GEMINI_API_KEY"));
-        assert_eq!(g.suggestion.model, crate::openai::GEMINI_DEFAULT_MODEL);
-        assert!(BackendKind::Gemini.needs_key());
-    }
-
-    /// A named provider is offered when its key is set, with its own base URL and default model.
-    #[test]
-    fn a_provider_key_offers_that_provider() {
-        let d = env_keys(|v| (v == "MOONSHOT_API_KEY").then(|| "k".to_string()));
-        let p = d.iter().find(|x| x.suggestion.name == "Moonshot").expect("Moonshot offered");
-        assert!(!p.needs_key);
-        assert!(p.reason.contains("MOONSHOT_API_KEY"));
-        assert_eq!(p.suggestion.base_url.as_deref(), Some("https://api.moonshot.ai/v1"));
-        assert_eq!(p.suggestion.model.as_str(), "kimi-k3.1-pro");
-        // A key that nobody has does not add a row.
-        assert!(d.iter().all(|x| x.suggestion.name != "DeepSeek"));
-    }
 
     #[test]
     fn closed_port_is_fast_and_negative() {
@@ -701,6 +457,11 @@ mod tests {
             "http://gpu.lan:1234/v1",
             "http://studio.home.arpa/v1",
             "http://llm.internal:8080",
+            // A tailnet is your own machines: Tailscale's MagicDNS name and its address range.
+            "https://server.tailc63ae8.ts.net:4444/v1",
+            "http://desktop2.home:1234/v1",
+            "http://100.64.0.1:4000/v1",
+            "http://100.127.255.255/v1",
         ] {
             assert!(on_this_network(url), "{url}");
         }
@@ -713,6 +474,11 @@ mod tests {
             "http://",
             "https://lan.example.com",
             "https://internal.example.com/v1",
+            // A suffix that only looks local, and the range next to the tailnet's.
+            "https://router.ts.net.example.com/v1",
+            "https://home.att.net/v1",
+            "http://100.63.0.1/v1",
+            "http://100.128.0.1/v1",
         ] {
             assert!(!on_this_network(url), "{url}");
         }

@@ -430,25 +430,13 @@ fn engines(app: &mut CraftApp, ui: &mut Ui) {
     }
 }
 
-/// Keep both selectors in place while their model-specific choices load or fail. Loading is
-/// scheduled after drawing, and a failed lookup stays visible until explicitly retried.
-fn model_options_loading(ui: &mut Ui, backend: &str) {
-    ui.add_enabled_ui(false, |ui| {
-        controls(ui, |ui| {
-            ui.label(tr("Context window"));
-            widgets::dropdown(("model-context", backend)).selected_text(tr("Default")).show_ui(ui, |_| {});
-        });
-    });
-}
-
-/// Draw AI settings and model pickers, preserving drafts during contention and invalidating confirmed context changes.
+/// Draw AI settings and model pickers, preserving drafts during contention.
 /// Connection checks are delegated to the shared worker API.
 fn ai(app: &mut CraftApp, ui: &mut Ui) {
     if app.agent_model_picker.as_ref().is_some_and(|p| app.hub.model_context(&p.context.backend.config.name).is_ok_and(|current| current != p.context)) {
         app.agent_model_picker = None;
     }
     let t = Tokens::get(ui.ctx());
-    crate::engine_ui::assets_settings(app, ui);
     ui.add_space(theme::space::LG);
     widgets::caption(ui, "Your brains");
     ui.add_space(theme::space::XS);
@@ -469,16 +457,12 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
     let mut save_folder = None;
     // Taken out while the rows borrow the app, and put back after them.
     let mut folder_drafts = std::mem::take(&mut app.folder_inputs);
-    let mut key_drafts = std::mem::take(&mut app.backend_key_inputs);
     let (mut pick_model, mut chosen_model, mut close_picker) = (None, None, false);
     let mut chosen_effort = None;
     let mut save_request_rate = None;
     let mut chosen_tools = None;
-    let (mut pick_agent_model, mut chosen_agent_model, mut remote_program) = (None, None, None);
-    let (mut tune_models, mut save_tuning) = (Vec::new(), None);
-    // A saved API key being replaced or forgotten (the keychain work happens off this frame).
-    let (mut save_key, mut forget_key) = (None, None);
-    // The AI whose Remove was pressed once: asked again before its key is deleted.
+    let (mut pick_agent_model, mut chosen_agent_model) = (None, None);
+    // The AI whose Remove was pressed once: asked again before it is deleted.
     let confirm_id = egui::Id::new("remove-ai");
     let confirming: Option<String> = ui.data(|d| d.get_temp(confirm_id));
     for b in &app.backends {
@@ -508,11 +492,10 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                     let live_catalog = b.kind == BackendKind::AgentCli && craft_anything_ai::cli_agents::adapter_for(&b.model).has_model_catalog();
                     // An API's model has its own line below; an agent app is named by its `model`.
                     let what = if model_in_use.is_some() && b.kind != BackendKind::AgentCli { String::new() } else { format!(" · {}", b.model) };
-                    let ssh = b.ssh_host.as_ref().map(|h| format!(" · ssh {h}")).unwrap_or_default();
-                    ui.add(egui::Label::new(RichText::new(format!("{:?}{what}{ssh}", b.kind)).color(t.text_faint).size(theme::CAPTION)).truncate());
+                    ui.add(egui::Label::new(RichText::new(format!("{:?}{what}", b.kind)).color(t.text_faint).size(theme::CAPTION)).truncate());
                     // An agent app on this computer: which program runs it, for one installed
                     // where it isn't looked for (#53).
-                    if b.kind == BackendKind::AgentCli && b.ssh_host.as_deref().is_none_or(|h| h.trim().is_empty()) {
+                    if b.kind == BackendKind::AgentCli {
                         let program = app.backend_options.get(&b.name).and_then(|o| o.command.as_ref());
                         controls(ui, |ui| {
                             // The links at the caption's size, so the line reads as one.
@@ -545,9 +528,9 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                             });
                         }
                     }
-                    // The folder it keeps its sign-in in (Claude Code's CLAUDE_CONFIG_DIR), typed
-                    // so `~/` and hidden folders work, here or over SSH: another folder is another
-                    // account. Saved on Enter or when the field is left; empty is its usual one.
+                    // The folder it keeps its sign-in in, typed so `~/` and hidden folders work:
+                    // another folder is another account. Saved on Enter or when the field is left;
+                    // empty is its usual one.
                     if craft_anything_ai::folder_var(b).is_some() {
                         let saved = app.backend_options.get(&b.name).and_then(|o| o.config_dir.clone()).unwrap_or_default();
                         let id = egui::Id::new(("agent-folder", &b.name));
@@ -557,7 +540,7 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                         }
                         let mut text = folder_drafts.get(&b.name).cloned().unwrap_or_else(|| saved.clone());
                         ui.add_space(theme::space::XS);
-                        let label = ui.label(RichText::new(tr("Claude Code folder (CLAUDE_CONFIG_DIR)")).size(theme::CAPTION).color(t.text_dim));
+                        let label = ui.label(RichText::new(trf("{name} folder", &[("name", &b.name)])).size(theme::CAPTION).color(t.text_dim));
                         ui.label(
                             RichText::new(tr("Its own sign-in, settings and conversations: another folder is another account. Empty: its usual folder."))
                                 .color(t.text_faint)
@@ -567,7 +550,7 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                             .add(
                                 egui::TextEdit::singleline(&mut text)
                                     .id(id)
-                                    .hint_text("~/.claude")
+                                    .hint_text("~/.config")
                                     .desired_width(260.0)
                                     .frame(widgets::text_field_frame_compact(&t)),
                             )
@@ -580,25 +563,9 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                         }
                         ui.add_space(theme::space::XS);
                     }
-                    // How hard it thinks: every Claude level for Claude, OpenAI's for the OpenAI-style APIs.
+                    // How hard it thinks: OpenAI's levels, for a local server that takes them.
                     let effort = craft_anything_ai::effort_in_use(b, app.backend_options.get(&b.name));
                     let effort_levels = craft_anything_ai::effort_levels(b);
-                    if b.kind == BackendKind::AgentCli && b.ssh_host.as_deref().is_some_and(|h| !h.trim().is_empty()) {
-                        let id = egui::Id::new(("remote-agent-program", &b.name));
-                        let mut program = ui
-                            .data_mut(|d| d.get_temp::<String>(id))
-                            .unwrap_or_else(|| app.backend_options.get(&b.name).and_then(|o| o.command.clone()).unwrap_or_default());
-                        controls(ui, |ui| {
-                            ui.label(tr("Remote program"));
-                            ui.add(
-                                egui::TextEdit::singleline(&mut program).hint_text(&b.model).desired_width(200.0).frame(widgets::text_field_frame_compact(&t)),
-                            );
-                            if widgets::link(ui, "Apply").clicked() {
-                                remote_program = Some((b.name.clone(), program.clone()));
-                            }
-                        });
-                        ui.data_mut(|d| d.insert_temp(id, program));
-                    }
                     // Which model it uses, and the ones it can be set to (#123).
                     if live_catalog {
                         let options = app.backend_options.get(&b.name);
@@ -645,21 +612,8 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                                     ui.label(RichText::new(tr("Asking for its models…")).color(t.text_faint).size(theme::CAPTION));
                                 }
                                 Some((_, Some(models))) => {
-                                    // Claude Code or Codex with no choice saved passes no model, so it
-                                    // uses the one its own settings name: `default` is what's shown. An
-                                    // API backend's model is its saved `config.model`.
-                                    let own_default =
-                                        b.kind == BackendKind::AgentCli && craft_anything_ai::cli_agents::adapter_for(&b.model).offers_own_default();
-                                    let picked = app.backend_options.get(&b.name).and_then(|o| o.cli_model.clone()).unwrap_or_else(|| {
-                                        if own_default { craft_anything_ai::anthropic::CLAUDE_CODE_DEFAULT.to_string() } else { b.model.clone() }
-                                    });
-                                    let shown = |m: &str| {
-                                        if m == craft_anything_ai::anthropic::CLAUDE_CODE_DEFAULT {
-                                            tr("Default (its own settings)").to_string()
-                                        } else {
-                                            m.to_string()
-                                        }
-                                    };
+                                    let picked = app.backend_options.get(&b.name).and_then(|o| o.cli_model.clone()).unwrap_or_else(|| b.model.clone());
+                                    let shown = |m: &str| m.to_string();
                                     let r = widgets::dropdown(("model", &b.name))
                                         .width(ui.available_size_before_wrap().x)
                                         .selected_text(shown(&picked))
@@ -681,7 +635,7 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                                 ui.label(RichText::new(tr("Effort:")).color(t.text_faint).size(theme::CAPTION));
                                 let shown = effort.map_or("default", craft_anything_ai::Effort::as_str);
                                 widgets::dropdown(("effort", &b.name)).selected_text(shown).show_ui(ui, |ui| {
-                                    // Claude always has a level; an OpenAI-style API is sent none until one is chosen.
+                                    // An agent app always has a level; an OpenAI-style API is sent none until one is chosen.
                                     let unset = (effort_levels != craft_anything_ai::Effort::ALL).then_some(None);
                                     for e in unset.into_iter().chain(effort_levels.iter().map(|&e| Some(e))) {
                                         if widgets::menu_item(ui, e == effort, e.map_or("default", craft_anything_ai::Effort::as_str)).clicked() && e != effort
@@ -693,45 +647,6 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                             }
                         });
                     }
-                    if craft_anything_ai::model_options::supported(b) {
-                        if let Some(draft) = app.model_tuning.get_mut(&b.name) {
-                            if let Some(choices) = &draft.choices {
-                                let mut changed = false;
-                                ui.add_enabled_ui(!draft.saving, |ui| {
-                                    controls(ui, |ui| {
-                                        ui.label(tr("Context window"));
-                                        let label = draft
-                                            .context
-                                            .and_then(|value| choices.context.iter().find(|choice| choice.value == value))
-                                            .map(|choice| tr(&choice.label))
-                                            .unwrap_or_else(|| tr("Default"));
-                                        widgets::dropdown(("model-context", &b.name)).selected_text(label).show_ui(ui, |ui| {
-                                            changed |= widgets::menu_choice(ui, &mut draft.context, None, tr("Default"));
-                                            for choice in &choices.context {
-                                                changed |= widgets::menu_choice(ui, &mut draft.context, Some(choice.value), tr(&choice.label));
-                                            }
-                                        });
-                                    });
-                                });
-                                if changed {
-                                    save_tuning = Some(draft.params());
-                                }
-                            } else {
-                                model_options_loading(ui, &b.name);
-                                if let Some(error) = &draft.error {
-                                    ui.add(egui::Label::new(RichText::new(error).color(t.danger)).wrap());
-                                    if icons::button(ui, "refresh-cw", theme::ControlSize::Small, false, "Load model options").clicked() {
-                                        tune_models.push(b.name.clone());
-                                    }
-                                } else {
-                                    ui.spinner();
-                                }
-                            }
-                        } else {
-                            model_options_loading(ui, &b.name);
-                            tune_models.push(b.name.clone());
-                        }
-                    }
                 }
             }
             if b.kind != BackendKind::AgentCli {
@@ -740,7 +655,7 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                 let auto = if craft_anything_ai::runs_here(b) {
                     tr("Auto: building tools only below a 64k window, every tool from there.")
                 } else {
-                    tr("Auto: every tool, as this AI is a paid service.")
+                    tr("Auto: every tool.")
                 };
                 // One change at a time: jobs finish in any order, so a second change's refresh could land before the
                 // first's and Settings would show the older choice. The row waits for the saving job, as the rate does.
@@ -799,41 +714,6 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                     ui.data_mut(|data| data.remove::<(String, Option<u64>)>(id));
                 }
             }
-            // A key saved in the app silently wins over the environment's, so it can be replaced
-            // here without removing the AI (#1358). Every API backend can need one; agent apps
-            // sign in their own way. The field stays even when a key is saved, so a replacement
-            // doesn't need Forget first.
-            if b.kind != BackendKind::AgentCli {
-                // A save or forget for this backend is still running: no later action may be
-                // submitted until it finishes, so workers can't overtake one another. Other
-                // backends keep their controls.
-                ui.add_space(theme::space::SM);
-                ui.add_enabled_ui(!app.backend_key_pending.contains(&b.name), |ui| {
-                    let saved = app.backend_keys.as_ref().and_then(|keys| keys.get(&b.name).copied()) == Some(true);
-                    let key = key_drafts.entry(b.name.clone()).or_default();
-                    controls(ui, |ui| {
-                        let r = ui.add(
-                            egui::TextEdit::singleline(key)
-                                .password(true)
-                                .hint_text(tr("API key (stored in your system keychain)"))
-                                .desired_width(260.0)
-                                .frame(widgets::text_field_frame_compact(&t)),
-                        );
-                        widgets::named(r, &trf("{name} key", &[("name", &b.name)]));
-                        let k = key.trim().to_string();
-                        if widgets::primary_icon(ui, None, "Save", !k.is_empty()).clicked() && !k.is_empty() {
-                            // Keep the draft until the save succeeds; a failure must not lose it.
-                            save_key = Some((b.name.clone(), k));
-                        }
-                        if saved {
-                            widgets::pill(ui, "Key saved", t.success, t.raised);
-                            if widgets::ghost(ui, None, "Forget the key").clicked() {
-                                forget_key = Some(b.name.clone());
-                            }
-                        }
-                    });
-                });
-            }
             ui.add_space(theme::space::MD);
             controls(ui, |ui| {
                 if app.state.backend.as_ref() != Some(&b.name) && widgets::secondary(ui, None, "Use for chat").clicked() {
@@ -848,7 +728,7 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                 } else if b.enabled && widgets::secondary(ui, None, "Build with this").clicked() {
                     builds = Some(Some(b.name.clone()));
                 }
-                // Who takes a game's files out in Deep mode (an API backend, e.g. Kimi K3).
+                // Who takes a game's files out in Deep mode (an API backend).
                 if b.kind != BackendKind::AgentCli {
                     if app.extractor.as_ref() == Some(&b.name) {
                         if widgets::secondary(ui, Some("package"), "Extracts")
@@ -861,7 +741,7 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                         extracts = Some(Some(b.name.clone()));
                     }
                 }
-                if b.kind == BackendKind::AgentCli && b.ssh_host.as_deref().is_none_or(|host| host.trim().is_empty()) {
+                if b.kind == BackendKind::AgentCli {
                     let pending = app.agent_connections.get(&b.name) == Some(&None);
                     ui.add_enabled_ui(!pending, |ui| {
                         if widgets::secondary(ui, None, if pending { "Checking" } else { "Check" }).clicked() {
@@ -869,23 +749,16 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                         }
                     });
                 }
-                // Off: kept with its key, but nothing uses it.
-                let (label, tip) = if b.enabled {
-                    ("Turn off", "Nothing uses it until it's on again; it keeps its key.")
-                } else {
-                    ("Turn on", "Builds and answers may use it again.")
-                };
+                // Off: kept, but nothing uses it.
+                let (label, tip) =
+                    if b.enabled { ("Turn off", "Nothing uses it until it's on again.") } else { ("Turn on", "Builds and answers may use it again.") };
                 if widgets::secondary(ui, None, label).on_hover_text(tr(tip)).clicked() {
                     toggle = Some((b.name.clone(), !b.enabled));
                 }
                 if confirming.as_ref() == Some(&b.name) {
-                    // A key save or forget for this backend is still running: the save could
-                    // write the key back after the backend and its key are gone.
-                    ui.add_enabled_ui(!app.backend_key_pending.contains(&b.name), |ui| {
-                        if widgets::danger(ui, Some("trash-2"), "Remove it and its key").clicked() {
-                            remove = Some(b.name.clone());
-                        }
-                    });
+                    if widgets::danger(ui, Some("trash-2"), "Remove it").clicked() {
+                        remove = Some(b.name.clone());
+                    }
                     if widgets::ghost(ui, None, "Keep it").clicked() {
                         ui.data_mut(|d| d.remove::<String>(confirm_id));
                     }
@@ -904,8 +777,6 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
         });
         ui.add_space(theme::space::SM);
     }
-    key_drafts.retain(|name, _| app.backends.iter().any(|backend| &backend.name == name));
-    app.backend_key_inputs = key_drafts;
     app.folder_inputs = folder_drafts;
     if let Some((name, rate, id)) = save_request_rate {
         let job = app.set_requests_per_minute(&name, rate);
@@ -915,12 +786,6 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
     if let Some((name, list, id)) = chosen_tools {
         let job = app.set_tool_list(&name, list);
         ui.data_mut(|data| data.insert_temp(id, job));
-    }
-    if let Some((name, key)) = save_key {
-        app.save_backend_key(name, key);
-    }
-    if let Some(name) = forget_key {
-        app.remove_backend_key(name);
     }
     if let Some((name, on)) = toggle {
         app.set_backend_enabled(&name, on);
@@ -944,9 +809,6 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
     if let Some(name) = pick_model {
         app.pick_model(&name);
     }
-    if let Some((name, program)) = remote_program {
-        app.set_agent_program(&name, Some(program));
-    }
     if let Some(name) = pick_agent_model {
         app.reload_agent_model(&name);
     }
@@ -962,12 +824,6 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
     if close_picker {
         app.model_picker = None;
         app.agent_model_picker = None;
-    }
-    for name in tune_models {
-        app.pick_model_options(&name);
-    }
-    if let Some(params) = save_tuning {
-        app.set_model_options(params);
     }
     if let Some(name) = remove {
         ui.data_mut(|d| d.remove::<String>(confirm_id));
@@ -999,7 +855,7 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
     ui.add_space(theme::space::XS);
     if detected.is_empty() && !app.detecting {
         ui.label(
-            RichText::new(tr("Nothing found yet. We look for API keys, local model servers (Ollama, LM Studio) and agent apps you already have. One on another port or computer can be added by its address below."))
+            RichText::new(tr("Nothing found yet. We look for local model servers (Ollama, LM Studio) and agent apps you already have. One on another port on your network can be added by its address below."))
                 .color(t.text_faint),
         );
     }
@@ -1009,9 +865,8 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
     }
     for d in detected.into_iter().filter(|d| crate::detect_tabs::tab_of(d) == tab) {
         let configured = app.backends.iter().any(|b| b.name == d.suggestion.name);
-        let ssh = d.suggestion.ssh_host.as_deref().map(str::trim).filter(|h| !h.is_empty());
         let saved = app.backend_options.get(&d.suggestion.name);
-        let options = add_options(&d.suggestion, configured, saved, app.state.remote_commands.get(&d.suggestion.name).map(String::as_str));
+        let options = add_options(configured, saved);
         widgets::panel(&t).show(ui, |ui| {
             ui.set_width(ui.available_width());
             // The buttons first, in the top right corner, then the name and reason wrapped in the
@@ -1022,20 +877,20 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
             let mut right_ui = ui.new_child(egui::UiBuilder::new().max_rect(top).layout(egui::Layout::right_to_left(egui::Align::Min)));
             if configured {
                 widgets::pill(&mut right_ui, "Added", t.success, t.raised);
-                // Claude Code once more, to give it another account's folder.
+                // An agent app once more, to give it another account's folder.
                 if craft_anything_ai::folder_var(&d.suggestion).is_some()
                     && widgets::link(&mut right_ui, "Add another").on_hover_text(tr("Add it again, to choose another account's folder for it.")).clicked()
                 {
                     let taken = |n: &String| app.backends.iter().any(|b| &b.name == n);
                     if let Some(name) = (2..100).map(|i| format!("{} {i}", d.suggestion.name)).find(|n| !taken(n)) {
-                        app.add_backend_with_options(craft_anything_ai::BackendConfig { name, ..d.suggestion.clone() }, options.clone(), None);
+                        app.add_backend_with_options(craft_anything_ai::BackendConfig { name, ..d.suggestion.clone() }, options.clone());
                     }
                 }
-            } else if !d.needs_key && widgets::primary(&mut right_ui, "Add").clicked() {
-                app.add_backend_with_options(d.suggestion.clone(), options.clone(), None);
+            } else if widgets::primary(&mut right_ui, "Add").clicked() {
+                app.add_backend_with_options(d.suggestion.clone(), options.clone());
             }
             let right = right_ui.min_rect();
-            // Nothing on the right (a key to paste below instead): the text takes the whole width.
+            // Nothing on the right: the text takes the whole width.
             let text_right = if right.width() > 0.0 { right.left() - ui.spacing().item_spacing.x } else { top.right() };
             let mut left_ui =
                 ui.new_child(egui::UiBuilder::new().max_rect(top.with_max_x(text_right.max(top.left()))).layout(egui::Layout::top_down(egui::Align::Min)));
@@ -1044,44 +899,6 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                 egui::Label::new(RichText::new(&d.reason).color(t.text_faint).size(theme::CAPTION).line_height(Some(theme::leading(theme::CAPTION)))).wrap(),
             );
             ui.advance_cursor_after_rect(left_ui.min_rect().union(right));
-            // A host from ~/.ssh/config may run the agent under another name or path: give it
-            // before adding, so the check runs that command instead of the usual one.
-            if let Some(host) = ssh
-                && d.suggestion.kind == BackendKind::AgentCli
-            {
-                ui.add_space(theme::space::XS);
-                let usual = craft_anything_ai::cli_agents::program_for(&d.suggestion.model);
-                let saved = app.backend_options.get(&d.suggestion.name).and_then(|options| options.command.clone());
-                let command = app.state.remote_commands.entry(d.suggestion.name.clone()).or_insert_with(|| saved.unwrap_or_default());
-                ui.add(
-                    egui::TextEdit::singleline(command)
-                        .hint_text(trf("{program} (or its path on {host})", &[("program", &usual), ("host", host)]))
-                        .desired_width(320.0)
-                        .frame(widgets::text_field_frame(&t)),
-                );
-            }
-            // Hosted API providers accept a pasted key even when the environment already has one,
-            // so a different key can be stored without editing environment variables (#1358).
-            if crate::detect_tabs::can_paste_key(&d) && !configured {
-                controls(ui, |ui| {
-                    let key = app.key_inputs.entry(d.suggestion.name.clone()).or_default();
-                    let r = ui.add(
-                        egui::TextEdit::singleline(key)
-                            .id_salt(("detected-key", &d.suggestion.name))
-                            .password(true)
-                            .hint_text(tr("API key (stored in your system keychain)"))
-                            .desired_width((ui.available_width() - FRAME).clamp(0.0, 260.0))
-                            .frame(widgets::text_field_frame_compact(&Tokens::get(ui.ctx()))),
-                    );
-                    widgets::named(r, &trf("{name} key", &[("name", &d.suggestion.name)]));
-                    let k = key.trim().to_string();
-                    if widgets::primary_icon(ui, None, if d.needs_key { "Add" } else { "Add with key" }, !k.is_empty()).clicked() && !k.is_empty() {
-                        // The key goes to the keychain; the app keeps no copy of it.
-                        app.key_inputs.remove(&d.suggestion.name);
-                        app.add_backend(d.suggestion.clone(), Some(k));
-                    }
-                });
-            }
         });
         ui.add_space(theme::space::SM);
     }
@@ -1129,9 +946,6 @@ pub(crate) fn server_form(app: &mut CraftApp, ui: &mut Ui) {
     let mut add = false;
     controls(ui, |ui| {
         field(ui, &mut form.model, "model (optional)", 150.0, "Model", false);
-        // Room for the Add button after it.
-        let w = (ui.available_size_before_wrap().x - FRAME - 90.0).max(120.0);
-        field(ui, &mut form.key, "API key, if it needs one", w, "API key", true);
         add = widgets::primary_icon(ui, Some("plus"), "Add", ready).clicked() && ready;
     });
     // The server listed several chat models and didn't say which is loaded: the person chooses
@@ -1222,31 +1036,6 @@ fn builds(app: &mut CraftApp, ui: &mut Ui) {
             ui.label(craft_anything_engine::evidence::human_bytes(bytes));
         });
     }
-    widgets::caption(ui, "Generated art (games)");
-    let a = &mut app.settings.assets;
-    row(
-        ui,
-        "Budget for a new project",
-        "What a new game may spend on generated pictures and 3D models before you're asked. Each project keeps its own.",
-        |ui| {
-            changed |= number(ui, &mut a.budget_usd, 0.0..=10_000.0, "$", "");
-        },
-    );
-    let table = craft_anything_engines::assets::Catalogue::built_in();
-    row(ui, "Picture model", "What pictures and textures are made with.", |ui| {
-        let current = table.image_model(a.image_model.as_deref()).or_else(|_| table.image_model(None)).map(|m| m.name.clone()).unwrap_or_default();
-        widgets::dropdown("image-model").selected_text(current).show_ui(ui, |ui| {
-            for m in table.images() {
-                let price = crate::usage::asset_cost_words(m.cost(craft_anything_engines::assets::Shape::Square));
-                let label = format!("{} · {} {}", m.name, price, tr("a picture"));
-                let on = a.image_model.as_deref() == Some(m.id.as_str());
-                if widgets::menu_item(ui, on, label).on_hover_text(&m.licence).clicked() && !on {
-                    a.image_model = Some(m.id.clone());
-                    changed = true;
-                }
-            }
-        });
-    });
     if changed {
         app.settings_changed();
     }
@@ -1397,7 +1186,7 @@ fn safety(app: &mut CraftApp, ui: &mut Ui) {
     row(
         ui,
         "Auto mode",
-        "Builds keep going without stopping to ask you before an action. The builder still never deletes outside its project, changes system settings or publishes anything, and stays within each project's asset budget.",
+        "Builds keep going without stopping to ask you before an action. The builder still never deletes outside its project, changes system settings or publishes anything.",
         |ui| {
             if widgets::toggle(ui, &mut app.settings.auto_mode, "Keep going without asking").changed() {
                 app.settings_changed();
@@ -1459,20 +1248,10 @@ pub(crate) fn settings_not_saved(e: &craft_anything_engine::evidence::ToolError)
     said
 }
 
-/// The options a suggestion is added with. An SSH agent uses the command typed for it (else its
-/// usual program); another account of a configured one keeps that backend's saved options, and a
-/// command typed for it wins. Other suggestions have no options of their own.
-fn add_options(config: &craft_anything_ai::BackendConfig, configured: bool, saved: Option<&BackendOptions>, command: Option<&str>) -> BackendOptions {
-    let command = command.map(str::trim).filter(|c| !c.is_empty()).map(str::to_string);
-    if configured {
-        let mut options = saved.cloned().unwrap_or_default();
-        if let Some(command) = command {
-            options.command = Some(command);
-        }
-        return options;
-    }
-    let ssh = config.ssh_host.as_deref().is_some_and(|h| !h.trim().is_empty());
-    if config.kind == BackendKind::AgentCli && ssh { BackendOptions { command, ..Default::default() } } else { BackendOptions::default() }
+/// The options a suggestion is added with. Another account of a configured backend keeps that
+/// backend's saved options; other suggestions have no options of their own.
+fn add_options(configured: bool, saved: Option<&BackendOptions>) -> BackendOptions {
+    if configured { saved.cloned().unwrap_or_default() } else { BackendOptions::default() }
 }
 
 #[cfg(test)]
@@ -1481,26 +1260,14 @@ mod tests {
     use crate::{Done, builders::AgentModelPicker, demo, jobs::Finished};
     use craft_anything_ai::{BackendConfig, BackendKind};
 
-    /// The command typed for an SSH agent is what gets added and checked; another account keeps the
-    /// configured command, and a local agent has none.
+    /// A suggestion that isn't set up yet brings no options of its own; another account of a
+    /// configured backend keeps that backend's saved ones.
     #[test]
-    fn an_ssh_agent_adds_with_the_command_typed_for_it() {
-        let ssh = BackendConfig {
-            name: "Claude on box".into(),
-            kind: BackendKind::AgentCli,
-            model: "claude-code".into(),
-            base_url: None,
-            ssh_host: Some("box".into()),
-            enabled: true,
-        };
-        assert_eq!(add_options(&ssh, false, None, Some(" /opt/claude ")).command.as_deref(), Some("/opt/claude"));
-        assert!(add_options(&ssh, false, None, None).command.is_none());
-        assert!(add_options(&ssh, false, None, Some("  ")).command.is_none(), "blank is the usual program");
-        let saved = BackendOptions { command: Some("/saved/claude".into()), ..Default::default() };
-        assert_eq!(add_options(&ssh, true, Some(&saved), None).command.as_deref(), Some("/saved/claude"), "another account keeps the command");
-        assert_eq!(add_options(&ssh, true, Some(&saved), Some("/typed")).command.as_deref(), Some("/typed"), "a typed one wins");
-        let local = BackendConfig { ssh_host: None, ..ssh.clone() };
-        assert!(add_options(&local, false, None, Some("/x")).command.is_none(), "a local agent has no remote command");
+    fn a_second_account_of_a_configured_backend_keeps_its_options() {
+        let saved = BackendOptions { command: Some("/opt/opencode".into()), ..Default::default() };
+        assert_eq!(add_options(true, Some(&saved)).command.as_deref(), Some("/opt/opencode"), "another account keeps the program");
+        assert_eq!(add_options(true, None), BackendOptions::default(), "a backend with no saved options adds none");
+        assert_eq!(add_options(false, Some(&saved)), BackendOptions::default(), "a new suggestion brings no options of its own");
     }
 
     /// Settings that couldn't be loaded say so where the person is looking, with the file's name.
@@ -1537,17 +1304,10 @@ mod tests {
     }
 
     #[test]
-    /// A non-Codex local agent gets the same Check action and result presentation.
+    /// An agent app gets the Check action and its result shown in the card.
     fn agent_connection_check_and_its_result_are_visible_in_settings() {
         let mut app = demo::app(demo::engine(craft_anything_engine::Mode::Experienced, true));
-        app.backends = vec![BackendConfig {
-            name: "Agent test".into(),
-            kind: BackendKind::AgentCli,
-            model: "plain-test-agent".into(),
-            base_url: None,
-            ssh_host: None,
-            enabled: true,
-        }];
+        app.backends = vec![BackendConfig { name: "Agent test".into(), kind: BackendKind::AgentCli, model: "opencode".into(), base_url: None, enabled: true }];
         app.agent_connections.insert("Agent test".into(), Some(Err("Agent test is installed but is not signed in.".into())));
         let context = egui::Context::default();
         theme::install_fonts(&context);
@@ -1580,7 +1340,13 @@ mod tests {
         app.builder = Some("Chat backend".into());
         app.detected = None;
         app.backends = ["Chat backend", "Project builder"]
-            .map(|name| BackendConfig { name: name.into(), kind: BackendKind::Openai, model: "gpt-test".into(), base_url: None, ssh_host: None, enabled: true })
+            .map(|name| BackendConfig {
+                name: name.into(),
+                kind: BackendKind::OpenaiCompatible,
+                model: "test-model".into(),
+                base_url: Some("http://127.0.0.1:9/v1".into()),
+                enabled: true,
+            })
             .to_vec();
 
         let context = egui::Context::default();
@@ -1608,170 +1374,6 @@ mod tests {
         app.backends[0].enabled = false;
         assert!(settings_text(&mut app).contains("No builder available for a new run."));
         assert_eq!(app.workspace.as_ref().unwrap().manifest.builder.as_deref(), Some("Project builder"));
-    }
-
-    /// #1358: an API backend with a saved key can have it replaced or forgotten in place, while an
-    /// agent app (which signs in its own way) has no key row.
-    #[test]
-    fn a_saved_backend_key_can_be_replaced_or_forgotten() {
-        use std::collections::BTreeMap;
-
-        let mut app = demo::app(demo::engine(craft_anything_engine::Mode::Experienced, true));
-        app.backends = vec![BackendConfig {
-            name: "OpenAI test".into(),
-            kind: BackendKind::Openai,
-            model: "gpt-test".into(),
-            base_url: None,
-            ssh_host: None,
-            enabled: true,
-        }];
-        let render = |app: &mut CraftApp| {
-            let context = egui::Context::default();
-            theme::install_fonts(&context);
-            let mut output = context.run_ui(Default::default(), |ui| ai(app, ui));
-            output.textures_delta.clear();
-            output
-                .shapes
-                .iter()
-                .filter_map(|shape| match &shape.shape {
-                    egui::epaint::Shape::Text(text) => Some(text.galley.text().to_string()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-
-        app.backend_keys = Some(BTreeMap::from([("OpenAI test".to_string(), true)]));
-        let text = render(&mut app);
-        assert!(text.contains("Key saved"), "a saved key says so: {text}");
-        assert!(text.contains("Forget the key"), "and can be forgotten without removing the AI: {text}");
-        assert!(text.contains("API key (stored in your system keychain)"), "and replaced without forgetting it first: {text}");
-
-        app.backend_keys = Some(BTreeMap::from([("OpenAI test".to_string(), false)]));
-        let text = render(&mut app);
-        assert!(text.contains("API key (stored in your system keychain)"), "a backend without one asks for it: {text}");
-        assert!(text.contains("Save"));
-        assert!(!text.contains("Key saved"));
-
-        // Every API backend gets the row, including a local OpenAI-compatible server.
-        app.backends = vec![BackendConfig {
-            name: "Local test".into(),
-            kind: BackendKind::OpenaiCompatible,
-            model: "local-test".into(),
-            base_url: Some("http://127.0.0.1:9/v1".into()),
-            ssh_host: None,
-            enabled: true,
-        }];
-        app.backend_keys = Some(BTreeMap::from([("Local test".to_string(), false)]));
-        let text = render(&mut app);
-        assert!(text.contains("API key (stored in your system keychain)"), "a local server can take a key too: {text}");
-
-        app.backends = vec![BackendConfig {
-            name: "Agent test".into(),
-            kind: BackendKind::AgentCli,
-            model: "plain-test-agent".into(),
-            base_url: None,
-            ssh_host: None,
-            enabled: true,
-        }];
-        app.backend_keys = Some(BTreeMap::from([("Agent test".to_string(), false)]));
-        let text = render(&mut app);
-        assert!(!text.contains("Key saved"));
-        assert!(!text.contains("Forget the key"));
-        assert!(!text.contains("API key (stored in your system keychain)"), "an agent app has no key row: {text}");
-    }
-
-    /// A key check that started before a save or a newer check must not put the old state back.
-    #[test]
-    fn a_stale_backend_key_check_does_not_replace_a_newer_one() {
-        use std::collections::BTreeMap;
-
-        let mut app = demo::app(demo::engine(craft_anything_engine::Mode::Experienced, true));
-        app.backend_keys_request = 2;
-        app.backend_keys = Some(BTreeMap::from([("OpenAI".to_string(), true)]));
-        app.handle_done(Finished { job: 1, result: Ok(Done::BackendKeys { request: 1, keys: BTreeMap::from([("OpenAI".to_string(), false)]) }) });
-        assert_eq!(app.backend_keys.as_ref().and_then(|keys| keys.get("OpenAI")), Some(&true), "the newer state stays");
-        app.handle_done(Finished { job: 2, result: Ok(Done::BackendKeys { request: 2, keys: BTreeMap::from([("OpenAI".to_string(), false)]) }) });
-        assert_eq!(app.backend_keys.as_ref().and_then(|keys| keys.get("OpenAI")), Some(&false), "the current check applies");
-    }
-
-    /// A failed key save keeps what was typed; a success clears it only when it is still the same
-    /// text, so an edit made while the save was running is not lost.
-    #[test]
-    fn a_key_draft_survives_a_failed_save_and_a_newer_edit() {
-        use std::collections::BTreeMap;
-
-        let mut app = demo::app(demo::engine(craft_anything_engine::Mode::Experienced, true));
-        app.backend_keys_request = 1;
-        app.backend_key_inputs.insert("OpenAI".into(), "sk-draft".into());
-        app.handle_done(Finished {
-            job: 1,
-            result: Ok(Done::BackendKeyResult {
-                request: 1,
-                name: "OpenAI".into(),
-                keys: BTreeMap::from([("OpenAI".to_string(), false)]),
-                error: Some("keychain is locked".into()),
-                saved_key: None,
-                forgot: false,
-            }),
-        });
-        assert_eq!(app.backend_key_inputs.get("OpenAI").map(String::as_str), Some("sk-draft"), "a failure keeps the draft");
-        assert_eq!(app.backend_keys.as_ref().and_then(|keys| keys.get("OpenAI")), Some(&false), "a failure still refreshes the shown status");
-
-        app.backend_key_inputs.insert("OpenAI".into(), "sk-edited".into());
-        app.handle_done(Finished {
-            job: 2,
-            result: Ok(Done::BackendKeyResult {
-                request: 1,
-                name: "OpenAI".into(),
-                keys: BTreeMap::from([("OpenAI".to_string(), true)]),
-                error: None,
-                saved_key: Some("sk-saved".into()),
-                forgot: false,
-            }),
-        });
-        assert_eq!(app.backend_key_inputs.get("OpenAI").map(String::as_str), Some("sk-edited"), "a newer edit stays");
-
-        app.backend_key_inputs.insert("OpenAI".into(), "sk-saved ".into());
-        app.handle_done(Finished {
-            job: 3,
-            result: Ok(Done::BackendKeyResult {
-                request: 1,
-                name: "OpenAI".into(),
-                keys: BTreeMap::from([("OpenAI".to_string(), true)]),
-                error: None,
-                saved_key: Some("sk-saved".into()),
-                forgot: false,
-            }),
-        });
-        assert!(!app.backend_key_inputs.contains_key("OpenAI"), "the saved draft is cleared");
-
-        app.backend_key_inputs.insert("OpenAI".into(), "sk-next".into());
-        app.handle_done(Finished {
-            job: 4,
-            result: Ok(Done::BackendKeyResult {
-                request: 1,
-                name: "OpenAI".into(),
-                keys: BTreeMap::from([("OpenAI".to_string(), true)]),
-                error: Some("keychain is locked".into()),
-                saved_key: None,
-                forgot: true,
-            }),
-        });
-        assert_eq!(app.backend_key_inputs.get("OpenAI").map(String::as_str), Some("sk-next"), "a failed forget keeps the draft");
-
-        app.handle_done(Finished {
-            job: 5,
-            result: Ok(Done::BackendKeyResult {
-                request: 1,
-                name: "OpenAI".into(),
-                keys: BTreeMap::from([("OpenAI".to_string(), false)]),
-                error: None,
-                saved_key: None,
-                forgot: true,
-            }),
-        });
-        assert!(!app.backend_key_inputs.contains_key("OpenAI"), "a successful forget clears it");
     }
 
     /// A failed worker frees only its own Check button; unrelated pending/results remain intact.
@@ -1810,14 +1412,7 @@ mod tests {
         use egui_kittest::{Harness, kittest::Queryable};
         let context = ModelContext {
             backend: BackendEntry {
-                config: BackendConfig {
-                    name: "Test agent".into(),
-                    kind: BackendKind::AgentCli,
-                    model: "copilot".into(),
-                    base_url: None,
-                    ssh_host: None,
-                    enabled: true,
-                },
+                config: BackendConfig { name: "Test agent".into(), kind: BackendKind::AgentCli, model: "opencode".into(), base_url: None, enabled: true },
                 options: Default::default(),
             },
             directory: None,
@@ -1836,7 +1431,7 @@ mod tests {
             theme::install_fonts(ui.ctx());
             crate::builders::agent_model_picker(ui, &mut picker);
         });
-        harness.get_by_label("Model").click();
+        harness.get_by_label("OpenCode model").click();
         harness.run_steps(3);
         assert!(harness.query_by_label("auto").is_some());
         assert!(harness.query_by_label("auto · auto").is_none());
@@ -1847,32 +1442,20 @@ mod tests {
     fn shared_picker_warnings_name_the_configured_agent() {
         use craft_anything_ai::{BackendEntry, ModelContext};
         use egui_kittest::{Harness, kittest::Queryable};
-        for (agent, name) in [("copilot", "GitHub Copilot"), ("opencode", "OpenCode")] {
-            let context = ModelContext {
-                backend: BackendEntry {
-                    config: BackendConfig {
-                        name: "Test".into(),
-                        kind: BackendKind::AgentCli,
-                        model: agent.into(),
-                        base_url: None,
-                        ssh_host: None,
-                        enabled: true,
-                    },
-                    options: Default::default(),
-                },
-                directory: None,
-            };
-            let mut picker = AgentModelPicker { request: 1, context, model: Some("missing-model".into()), thinking: None, result: Some(Ok(Vec::new())) };
-            let harness = Harness::builder().build_ui(move |ui| {
-                theme::install_fonts(ui.ctx());
-                crate::builders::agent_model_picker(ui, &mut picker);
-            });
-            harness.get_by_label(format!("No chat models are visible in {name}. Check its setup, then reload.").as_str());
-            harness.get_by_label(format!("The saved model is no longer visible. Choose another model or the {name} default.").as_str());
-            if agent == "copilot" {
-                assert!(harness.query_by_label("The saved model is no longer visible. Choose another model or the OpenCode default.").is_none());
-            }
-        }
+        let context = ModelContext {
+            backend: BackendEntry {
+                config: BackendConfig { name: "Test".into(), kind: BackendKind::AgentCli, model: "opencode".into(), base_url: None, enabled: true },
+                options: Default::default(),
+            },
+            directory: None,
+        };
+        let mut picker = AgentModelPicker { request: 1, context, model: Some("missing-model".into()), thinking: None, result: Some(Ok(Vec::new())) };
+        let harness = Harness::builder().build_ui(move |ui| {
+            theme::install_fonts(ui.ctx());
+            crate::builders::agent_model_picker(ui, &mut picker);
+        });
+        harness.get_by_label("No chat models are visible in OpenCode. Check its setup, then reload.");
+        harness.get_by_label("The saved model is no longer visible. Choose another model or the OpenCode default.");
     }
 
     /// Busy frames retain matching catalogue results, ignore older requests and defer context invalidation until readable.
@@ -1880,10 +1463,7 @@ mod tests {
     fn a_busy_session_keeps_the_picker_and_its_matching_result() {
         let mut app = demo::app(demo::engine(craft_anything_engine::Mode::Experienced, true));
         app.hub
-            .add_backend(
-                BackendConfig { name: "OpenCode".into(), kind: BackendKind::AgentCli, model: "opencode".into(), base_url: None, ssh_host: None, enabled: true },
-                None,
-            )
+            .add_backend(BackendConfig { name: "OpenCode".into(), kind: BackendKind::AgentCli, model: "opencode".into(), base_url: None, enabled: true })
             .unwrap();
         app.backends = app.hub.backends();
         app.backend_options = app.hub.options();
@@ -1915,7 +1495,7 @@ mod tests {
     #[test]
     fn a_late_add_does_not_undo_a_choice_made_meanwhile() {
         let mut app = demo::app(demo::engine(craft_anything_engine::Mode::Beginner, false));
-        let added = |choices| Ok(Done::BackendAdded { name: "Home server".into(), result: Ok(()), choices, address: String::new(), submitted_command: None });
+        let added = |choices| Ok(Done::BackendAdded { name: "Home server".into(), result: Ok(()), choices, address: String::new() });
         let started = app.backend_choices;
         app.choose_backend(None);
         app.handle_done(Finished { job: 0, result: added(started) });
@@ -1924,37 +1504,10 @@ mod tests {
         assert_eq!(app.state.backend.as_deref(), Some("Home server"), "with no choice meanwhile, the added AI is chosen");
         // Two adds at once: the first one's selection isn't a choice, so the second is selected too.
         let started = app.backend_choices;
-        let other = |choices| Ok(Done::BackendAdded { name: "Laptop".into(), result: Ok(()), choices, address: String::new(), submitted_command: None });
+        let other = |choices| Ok(Done::BackendAdded { name: "Laptop".into(), result: Ok(()), choices, address: String::new() });
         app.handle_done(Finished { job: 0, result: added(started) });
         app.handle_done(Finished { job: 0, result: other(started) });
         assert_eq!(app.state.backend.as_deref(), Some("Laptop"), "the add that finished last is selected");
-    }
-
-    /// A command edited while its SSH check runs is newer than the one submitted: the add clears
-    /// only the exact draft it sent, and a failed check keeps whatever is there.
-    #[test]
-    fn a_command_edited_while_its_add_runs_is_kept() {
-        let mut app = demo::app(demo::engine(craft_anything_engine::Mode::Beginner, false));
-        let name = "Claude on box";
-        let answer = |result, submitted: Option<&str>, choices| crate::jobs::Finished {
-            job: 0,
-            result: Ok(Done::BackendAdded { name: name.into(), result, choices, address: String::new(), submitted_command: submitted.map(str::to_string) }),
-        };
-        app.state.remote_commands.insert(name.into(), " /opt/claude ".into());
-        app.handle_done(answer(Ok(()), Some("/opt/claude"), app.backend_choices));
-        assert!(!app.state.remote_commands.contains_key(name), "the submitted draft is cleared");
-
-        app.state.remote_commands.insert(name.into(), "/opt/claude --new".into());
-        app.handle_done(answer(Ok(()), Some("/opt/claude"), app.backend_choices));
-        assert_eq!(app.state.remote_commands.get(name).map(String::as_str), Some("/opt/claude --new"), "an edit made while the check ran stays");
-
-        app.state.remote_commands.insert(name.into(), "/opt/claude".into());
-        app.handle_done(answer(Err(craft_anything_engine::evidence::ToolError::invalid("not found")), Some("/opt/claude"), app.backend_choices));
-        assert_eq!(app.state.remote_commands.get(name).map(String::as_str), Some("/opt/claude"), "a failed check keeps the draft");
-
-        app.state.remote_commands.insert(name.into(), "/typed while checking".into());
-        app.handle_done(answer(Ok(()), None, app.backend_choices));
-        assert_eq!(app.state.remote_commands.get(name).map(String::as_str), Some("/typed while checking"), "a draft typed with no command submitted stays");
     }
 
     /// A chat started while an AI connects is a choice too: the add doesn't switch AI under it.
@@ -1967,17 +1520,16 @@ mod tests {
             kind: BackendKind::OpenaiCompatible,
             model: "m".into(),
             base_url: Some("http://127.0.0.1:9/v1".into()),
-            ssh_host: None,
             enabled: true,
         };
-        app.hub.add_backend(config, None).unwrap();
+        app.hub.add_backend(config).unwrap();
         app.state.backend = Some("Box".into());
         let started = app.backend_choices;
         app.send("Hi");
         assert!(app.conversation.is_some(), "the chat started");
         app.handle_done(Finished {
             job: 0,
-            result: Ok(Done::BackendAdded { name: "Laptop".into(), result: Ok(()), choices: started, address: String::new(), submitted_command: None }),
+            result: Ok(Done::BackendAdded { name: "Laptop".into(), result: Ok(()), choices: started, address: String::new() }),
         });
         assert_eq!(app.state.backend.as_deref(), Some("Box"), "the chat's AI stays chosen");
         assert!(app.conversation.is_some(), "the chat keeps going");
@@ -1986,7 +1538,7 @@ mod tests {
         app.send("And then?");
         app.handle_done(Finished {
             job: 0,
-            result: Ok(Done::BackendAdded { name: "Laptop".into(), result: Ok(()), choices: started, address: String::new(), submitted_command: None }),
+            result: Ok(Done::BackendAdded { name: "Laptop".into(), result: Ok(()), choices: started, address: String::new() }),
         });
         assert_eq!(app.state.backend.as_deref(), Some("Box"), "a follow-up keeps its AI");
         assert!(app.conversation.is_some(), "the follow-up's answer keeps going");
@@ -1994,39 +1546,20 @@ mod tests {
 }
 
 #[cfg(test)]
-mod model_options_tests {
+mod server_form_tests {
     use super::*;
-    use craft_anything_ai::config::{CliContext, CliReasoningEffort};
-    use craft_anything_ai::model_options::{ModelOption, ModelTuning};
 
     fn app_with_backend() -> CraftApp {
         let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, false));
         app.engine.session().settings.ai = Default::default();
         app.backends = vec![craft_anything_ai::BackendConfig {
-            name: "Copilot test".into(),
-            kind: BackendKind::AgentCli,
-            model: "copilot".into(),
-            base_url: None,
-            ssh_host: None,
+            name: "Local test".into(),
+            kind: BackendKind::OpenaiCompatible,
+            model: "test-model".into(),
+            base_url: Some("http://127.0.0.1:9/v1".into()),
             enabled: true,
         }];
         app
-    }
-
-    fn render(app: &mut CraftApp) -> String {
-        let context = egui::Context::default();
-        crate::theme::install_fonts(&context);
-        let mut output = context.run_ui(egui::RawInput::default(), |ui| ai(app, ui));
-        output.textures_delta.clear();
-        output
-            .shapes
-            .iter()
-            .filter_map(|shape| match &shape.shape {
-                egui::epaint::Shape::Text(text) => Some(text.galley.text().to_string()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
     }
 
     /// The text the address form draws.
@@ -2062,7 +1595,7 @@ mod model_options_tests {
         let ask = |app: &mut CraftApp, job| app.server_form.connecting = Some((job, "Npu".into(), std::time::Instant::now()));
         let answer = |job, address: &str, result| crate::jobs::Finished {
             job,
-            result: Ok(crate::Done::BackendAdded { name: "Npu".into(), result, choices: 0, address: address.into(), submitted_command: None }),
+            result: Ok(crate::Done::BackendAdded { name: "Npu".into(), result, choices: 0, address: address.into() }),
         };
         ask(&mut app, 7);
         app.handle_done(answer(7, A, Err(refused())));
@@ -2123,7 +1656,6 @@ mod model_options_tests {
                 result: Err(refused),
                 choices: app.backend_choices,
                 address: "http://127.0.0.1:0/v1".into(),
-                submitted_command: None,
             }),
         });
         assert!(app.server_form.connecting.is_none());
@@ -2153,380 +1685,11 @@ mod model_options_tests {
                 result: Err(craft_anything_engine::evidence::ToolError::cancelled()),
                 choices: app.backend_choices,
                 address: "http://127.0.0.1:0/v1".into(),
-                submitted_command: None,
             }),
         });
         assert!(app.server_form.connecting.is_none());
         let (text, error) = app.state.toasts.last().cloned().expect("a note");
         assert_eq!((text.as_str(), error), ("Stopped adding Home box.", false));
         assert_eq!(app.server_form.name, "Home box", "what was typed is kept to add it again");
-    }
-
-    #[test]
-    fn model_controls_use_shared_thinking_and_separate_context_without_loading_a_cli() {
-        let mut app = app_with_backend();
-        let mut draft = crate::ModelTuningDraft {
-            backend: "Copilot test".into(),
-            cli_model: Some("test-model".into()),
-            choices: None,
-            context: Some(CliContext::Long),
-            saving: false,
-            error: None,
-        };
-        draft.set_choices(ModelTuning {
-            model: "test-model".into(),
-            context: vec![ModelOption { value: CliContext::Long, label: "1M".into(), description: None }],
-            reasoning: vec![ModelOption { value: CliReasoningEffort::High, label: "high".into(), description: None }],
-        });
-        app.model_tuning.insert(draft.backend.clone(), draft);
-        let text = render(&mut app);
-        assert!(text.contains("Context window") && text.contains("Thinking depth") && text.contains("1M") && !text.contains("Reasoning"), "{text}");
-        assert_eq!(app.model_tuning["Copilot test"].params().context, Some(CliContext::Long));
-    }
-
-    #[test]
-    fn model_controls_are_always_visible_and_discovery_is_not_requeued_each_frame() {
-        let mut app = app_with_backend();
-        let text = render(&mut app);
-        assert!(text.contains("Context window") && text.contains("Thinking depth"), "{text}");
-        let jobs = app.jobs.list.len();
-        assert!(app.model_tuning.contains_key("Copilot test"));
-        render(&mut app);
-        assert_eq!(app.jobs.list.len(), jobs);
-        app.model_tuning.get_mut("Copilot test").unwrap().error = Some("Discovery unavailable".into());
-        let text = render(&mut app);
-        assert!(text.contains("Context window") && text.contains("Thinking depth") && text.contains("Discovery unavailable"), "{text}");
-        assert_eq!(app.jobs.list.len(), jobs, "failed discovery waits for an explicit retry");
-    }
-
-    #[test]
-    fn model_option_changes_save_without_closing_the_controls() {
-        let mut app = app_with_backend();
-        app.hub.add_backend(app.backends[0].clone(), None).unwrap();
-        app.backend_options = app.hub.options();
-        let state = crate::ModelTuningDraft {
-            backend: "Copilot test".into(),
-            cli_model: None,
-            choices: None,
-            context: Some(CliContext::Long),
-            saving: false,
-            error: None,
-        };
-        let params = state.params();
-        app.model_tuning.insert(state.backend.clone(), state);
-        app.set_model_options(params);
-        assert!(app.model_tuning["Copilot test"].saving);
-        let started = std::time::Instant::now();
-        while app.model_tuning["Copilot test"].saving && started.elapsed() < std::time::Duration::from_secs(3) {
-            for finished in app.jobs.poll() {
-                app.handle_done(finished);
-            }
-            std::thread::park_timeout(std::time::Duration::from_millis(5));
-        }
-        assert!(!app.model_tuning["Copilot test"].saving);
-        assert_eq!(app.hub.options()["Copilot test"].cli_context, Some(CliContext::Long));
-        assert_eq!(app.backend_options["Copilot test"].cli_thinking, None);
-    }
-
-    #[test]
-    fn choosing_a_model_automatically_repopulates_its_options() {
-        let mut app = app_with_backend();
-        app.hub
-            .add_backend_with(
-                craft_anything_ai::BackendEntry {
-                    config: app.backends[0].clone(),
-                    options: craft_anything_ai::BackendOptions {
-                        cli_model: Some("old-model".into()),
-                        command: Some("craft-anything-no-such-test-agent".into()),
-                        ..Default::default()
-                    },
-                },
-                None,
-            )
-            .unwrap();
-        app.backend_options = app.hub.options();
-        app.model_tuning.insert(
-            "Copilot test".into(),
-            crate::ModelTuningDraft {
-                backend: "Copilot test".into(),
-                cli_model: Some("old-model".into()),
-                choices: None,
-                context: None,
-                saving: false,
-                error: Some("Old choices".into()),
-            },
-        );
-        let mut options = app.backend_options["Copilot test"].clone();
-        options.cli_model = Some("new-model".into());
-        app.hub.add_backend_with(craft_anything_ai::BackendEntry { config: app.backends[0].clone(), options }, None).unwrap();
-        let result = crate::backends(&app.hub);
-        app.handle_done(crate::jobs::Finished { job: 0, result: Ok(result) });
-        assert_eq!(app.backend_options["Copilot test"].cli_model.as_deref(), Some("new-model"));
-        assert!(!app.model_tuning.contains_key("Copilot test"));
-        let text = render(&mut app);
-        assert!(text.contains("new-model") && text.contains("Context window") && text.contains("Thinking depth"), "{text}");
-        assert_eq!(app.model_tuning["Copilot test"].cli_model.as_deref(), Some("new-model"));
-        assert_eq!(app.model_tuning["Copilot test"].error, None);
-    }
-
-    /// #1358: an API provider detected from an environment variable still offers a labelled key
-    /// field and distinct button in Settings → AI so a person can paste a different key instead of
-    /// using the environment's, while local servers and harnesses do not show a key field.
-    #[test]
-    fn env_detected_providers_allow_pasting_a_custom_key_in_settings() {
-        use craft_anything_ai::{AiHub, BackendConfig, BackendKind, Detected, KeyStore};
-        use egui_kittest::{
-            Harness,
-            kittest::{NodeT, Queryable},
-        };
-
-        let tmp = tempfile::tempdir().unwrap();
-        let keys_path = tmp.path().join("keys.toml");
-        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Experienced, true));
-        app.hub = std::sync::Arc::new(AiHub::with_stores(app.engine.clone(), tmp.path().join("settings.toml"), KeyStore::file_only(keys_path.clone())));
-        app.backends.clear();
-        app.detected = Some(vec![
-            Detected {
-                suggestion: BackendConfig {
-                    name: "OpenAI".into(),
-                    kind: BackendKind::Openai,
-                    model: "gpt-4o".into(),
-                    base_url: None,
-                    ssh_host: None,
-                    enabled: true,
-                },
-                reason: "Found OPENAI_API_KEY in your environment".into(),
-                needs_key: false,
-            },
-            Detected {
-                suggestion: BackendConfig {
-                    name: "Requesty".into(),
-                    kind: BackendKind::OpenaiCompatible,
-                    model: "openai/gpt-4o".into(),
-                    base_url: Some("https://router.requesty.ai/v1".into()),
-                    ssh_host: None,
-                    enabled: true,
-                },
-                reason: "Found REQUESTY_API_KEY in your environment".into(),
-                needs_key: false,
-            },
-            Detected {
-                suggestion: BackendConfig {
-                    name: "Gemini (Google AI Studio)".into(),
-                    kind: BackendKind::Gemini,
-                    model: "gemini-2.5-flash".into(),
-                    base_url: None,
-                    ssh_host: None,
-                    enabled: true,
-                },
-                reason: "Paste a key from Google AI Studio.".into(),
-                needs_key: true,
-            },
-            Detected {
-                suggestion: BackendConfig {
-                    name: "Ollama".into(),
-                    kind: BackendKind::OpenaiCompatible,
-                    model: "llama3.2".into(),
-                    base_url: Some("http://127.0.0.1:11434/v1".into()),
-                    ssh_host: None,
-                    enabled: true,
-                },
-                reason: "Found Ollama running with 2 models.".into(),
-                needs_key: false,
-            },
-            Detected {
-                suggestion: BackendConfig {
-                    name: "Claude Code".into(),
-                    kind: BackendKind::AgentCli,
-                    model: "claude-code".into(),
-                    base_url: None,
-                    ssh_host: None,
-                    enabled: true,
-                },
-                reason: "Found the claude command on this computer.".into(),
-                needs_key: false,
-            },
-        ]);
-
-        let mut ready = false;
-        let mut h = Harness::builder().with_size(egui::vec2(720.0, 900.0)).build_ui_state(
-            move |ui, app: &mut CraftApp| {
-                if !ready {
-                    CraftApp::setup_context(ui.ctx());
-                    ready = true;
-                    return;
-                }
-                egui::ScrollArea::vertical().show(ui, |ui| ai(app, ui));
-            },
-            app,
-        );
-        h.run_steps(3);
-
-        // Read the AccessKit tree: hosted API providers expose labelled editable key fields, while
-        // local servers do not.
-        let openai_field = h.get_by_label("OpenAI key");
-        assert_eq!(openai_field.accesskit_node().role(), egui::accesskit::Role::PasswordInput);
-        assert!(!openai_field.accesskit_node().is_disabled());
-        assert_eq!(h.get_by_label("Requesty key").accesskit_node().role(), egui::accesskit::Role::PasswordInput);
-        assert!(h.query_by_label("Ollama key").is_none(), "local servers must not show an API key field");
-
-        // The paste-key button has its own label distinct from the environment-key Add button, and
-        // starts disabled until a non-empty key is entered; a `needs_key: true` card keeps "Add".
-        let enabled_adds = h.query_all_by_label("Add").filter(|n| !n.accesskit_node().is_disabled()).count();
-        assert_eq!(enabled_adds, 3, "OpenAI, Requesty and Ollama each have one enabled environment/direct Add button");
-        let disabled_adds = h.query_all_by_label("Add").filter(|n| n.accesskit_node().is_disabled()).count();
-        assert_eq!(disabled_adds, 2, "needs_key Gemini card and empty manual server form each show a disabled Add button");
-        let key_adds: Vec<_> = h.query_all_by_label("Add with key").collect();
-        assert_eq!(key_adds.len(), 2, "OpenAI and Requesty each have a distinct Add with key button");
-        assert!(key_adds[0].accesskit_node().is_disabled(), "Add with key is disabled while empty");
-
-        // Whitespace-only input keeps Add with key disabled.
-        h.get_by_label("OpenAI key").focus();
-        h.run();
-        h.get_by_label("OpenAI key").type_text("   ");
-        h.run_steps(2);
-        assert!(h.query_all_by_label("Add with key").next().unwrap().accesskit_node().is_disabled(), "whitespace-only key must keep Add with key disabled");
-
-        // Enter a custom key for OpenAI and click its Add with key button.
-        h.get_by_label("OpenAI key").type_text("sk-custom-override");
-        h.run_steps(2);
-        let openai_key_add = h.query_all_by_label("Add with key").next().expect("OpenAI Add with key button");
-        assert!(!openai_key_add.accesskit_node().is_disabled(), "Add with key enables once text is entered");
-        openai_key_add.click();
-        h.run_steps(2);
-
-        let started = std::time::Instant::now();
-        while !h.state().jobs.list.is_empty() && started.elapsed() < std::time::Duration::from_secs(5) {
-            let done = h.state_mut().jobs.poll();
-            for finished in done {
-                h.state_mut().handle_done(finished);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(h.state().hub.backends().iter().any(|b| b.name == "OpenAI"), "OpenAI backend was added");
-        assert!(h.state().hub.saved_backend_key("OpenAI").unwrap(), "pasted key was saved to the key store");
-        let store = KeyStore::file_only(keys_path.clone());
-        assert_eq!(
-            store.resolve_with("OpenAI", BackendKind::Openai, |v| (v == "OPENAI_API_KEY").then(|| "sk-stale-env".into())).as_deref(),
-            Some("sk-custom-override"),
-            "pasted key must win over a stale OPENAI_API_KEY environment variable"
-        );
-        assert_eq!(
-            store.resolve_with("Unpasted", BackendKind::Openai, |v| (v == "OPENAI_API_KEY").then(|| "sk-from-env".into())).as_deref(),
-            Some("sk-from-env"),
-            "a backend added without pasting still falls back to the environment variable"
-        );
-        let stored = std::fs::read_to_string(&keys_path).unwrap_or_default();
-        assert!(stored.contains("sk-custom-override"), "saved key matches pasted text: {stored}");
-        assert!(h.state().key_inputs.get("OpenAI").is_none_or(String::is_empty), "key draft is cleared after submit: {:?}", h.state().key_inputs.get("OpenAI"));
-
-        // Also paste a custom key for Requesty (hosted OpenaiCompatible provider).
-        h.get_by_label("Requesty key").focus();
-        h.run();
-        h.get_by_label("Requesty key").type_text("sk-requesty-custom");
-        h.run_steps(2);
-        let requesty_add = h.query_all_by_label("Add with key").find(|n| !n.accesskit_node().is_disabled()).expect("enabled Requesty Add with key");
-        requesty_add.click();
-        h.run_steps(2);
-        let started = std::time::Instant::now();
-        while !h.state().jobs.list.is_empty() && started.elapsed() < std::time::Duration::from_secs(5) {
-            let done = h.state_mut().jobs.poll();
-            for finished in done {
-                h.state_mut().handle_done(finished);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(h.state().hub.saved_backend_key("Requesty").unwrap(), "pasted Requesty key was saved");
-        assert_eq!(store.get("Requesty").as_deref(), Some("sk-requesty-custom"));
-
-        // Switch to Harnesses and confirm coding agents do not get an API key field.
-        h.get_by_label("Harnesses (1)").click();
-        h.run_steps(2);
-        assert!(h.query_by_label("Claude Code key").is_none(), "harnesses must not show an API key field");
-    }
-
-    /// #1358: first-run Brain step uses the same rule as Settings → AI for pasting a custom key on
-    /// an env-detected provider and labels its key field in the accessibility tree.
-    #[test]
-    fn first_run_allows_pasting_a_custom_key_for_env_detected_provider() {
-        use craft_anything_ai::{AiHub, BackendConfig, BackendKind, Detected, KeyStore};
-        use egui_kittest::{
-            Harness,
-            kittest::{NodeT, Queryable},
-        };
-
-        let tmp = tempfile::tempdir().unwrap();
-        let keys_path = tmp.path().join("keys.toml");
-        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
-        app.hub = std::sync::Arc::new(AiHub::with_stores(app.engine.clone(), tmp.path().join("settings.toml"), KeyStore::file_only(keys_path.clone())));
-        app.backends.clear();
-        app.state.first_run = crate::state::FirstRunStep::Brain;
-        app.detected = Some(vec![
-            Detected {
-                suggestion: BackendConfig {
-                    name: "OpenAI".into(),
-                    kind: BackendKind::Openai,
-                    model: "gpt-4o".into(),
-                    base_url: None,
-                    ssh_host: None,
-                    enabled: true,
-                },
-                reason: "Found OPENAI_API_KEY in your environment".into(),
-                needs_key: false,
-            },
-            Detected {
-                suggestion: BackendConfig {
-                    name: "Ollama".into(),
-                    kind: BackendKind::OpenaiCompatible,
-                    model: "llama3.2".into(),
-                    base_url: Some("http://127.0.0.1:11434/v1".into()),
-                    ssh_host: None,
-                    enabled: true,
-                },
-                reason: "Found Ollama running.".into(),
-                needs_key: false,
-            },
-        ]);
-
-        let mut ready = false;
-        let mut h = Harness::builder().with_size(egui::vec2(820.0, 900.0)).build_ui_state(
-            move |ui, app: &mut CraftApp| {
-                if !ready {
-                    CraftApp::setup_context(ui.ctx());
-                    ready = true;
-                    return;
-                }
-                crate::first_run::show(app, ui);
-            },
-            app,
-        );
-        h.run_steps(3);
-
-        let field = h.get_by_label("OpenAI key");
-        assert_eq!(field.accesskit_node().role(), egui::accesskit::Role::PasswordInput);
-        assert!(h.query_by_label("Ollama key").is_none());
-        let use_this_count = h.query_all_by_label("Use this").filter(|n| !n.accesskit_node().is_disabled()).count();
-        assert_eq!(use_this_count, 2, "OpenAI and Ollama each expose an enabled Use this button");
-        assert!(h.get_by_label("Connect").accesskit_node().is_disabled());
-
-        h.get_by_label("OpenAI key").focus();
-        h.run();
-        h.get_by_label("OpenAI key").type_text("sk-first-run-key");
-        h.run_steps(2);
-        assert!(!h.get_by_label("Connect").accesskit_node().is_disabled());
-        h.get_by_label("Connect").click();
-        h.run_steps(2);
-
-        let started = std::time::Instant::now();
-        while !h.state().jobs.list.is_empty() && started.elapsed() < std::time::Duration::from_secs(5) {
-            let done = h.state_mut().jobs.poll();
-            for finished in done {
-                h.state_mut().handle_done(finished);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(h.state().hub.saved_backend_key("OpenAI").unwrap());
-        let stored = std::fs::read_to_string(&keys_path).unwrap_or_default();
-        assert!(stored.contains("sk-first-run-key"), "{stored}");
     }
 }

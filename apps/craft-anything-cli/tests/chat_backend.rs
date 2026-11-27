@@ -1,6 +1,6 @@
 //! A named chat must not run an AI the person turned off (`ai off` says nothing uses it).
 //!
-//! The test gives the binary its own config, home and `PATH`, and a stand-in `claude` that writes
+//! The test gives the binary its own config, home and `PATH`, and a stand-in `opencode` that writes
 //! a marker if it is started at all, so neither the person's settings nor an installed agent can
 //! decide the result.
 #![cfg(unix)]
@@ -29,12 +29,12 @@ fn a_named_chat_does_not_start_a_turned_off_agent() {
     let home = tempfile::tempdir().unwrap();
     let bin = tempfile::tempdir().unwrap();
     let marker = config.path().join("ran.txt");
-    let program = bin.path().join("claude");
+    let program = bin.path().join("opencode");
     std::fs::write(&program, format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\nexit 0\n", marker.display())).unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::write(
         config.path().join("config.toml"),
-        format!("[[ai.backends]]\nname = \"Fake\"\nkind = \"agent_cli\"\nmodel = \"claude\"\nenabled = false\ncommand = \"{}\"\n", program.display()),
+        format!("[[ai.backends]]\nname = \"Fake\"\nkind = \"agent_cli\"\nmodel = \"opencode\"\nenabled = false\ncommand = \"{}\"\n", program.display()),
     )
     .unwrap();
 

@@ -25,8 +25,6 @@ pub struct AskedQuestion {
     /// From a copy of the builder's own session (it remembers the build).
     pub from_session: bool,
     pub backend: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cost_usd: Option<f64>,
     /// How many items the project's feed held when it was asked: where it shows in the conversation.
     pub after: usize,
     pub at_ms: u64,
@@ -44,8 +42,8 @@ fn asked_in_deep() -> bool {
 }
 
 impl AskedQuestion {
-    pub fn new(question: String, answer: String, from_session: bool, backend: String, cost_usd: Option<f64>, after: usize) -> Self {
-        Self { question, answer, from_session, backend, cost_usd, after, at_ms: now_ms(), deep: asked_in_deep(), told: false }
+    pub fn new(question: String, answer: String, from_session: bool, backend: String, after: usize) -> Self {
+        Self { question, answer, from_session, backend, after, at_ms: now_ms(), deep: asked_in_deep(), told: false }
     }
 }
 
@@ -121,7 +119,7 @@ mod tests {
     use crate::workspace::TargetRef;
 
     fn asked(q: &str, after: usize) -> AskedQuestion {
-        AskedQuestion::new(q.into(), "in src".into(), true, "Claude".into(), None, after)
+        AskedQuestion::new(q.into(), "in src".into(), true, "OpenCode".into(), after)
     }
 
     #[test]

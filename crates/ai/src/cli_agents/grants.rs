@@ -64,39 +64,9 @@ struct Declared {
 /// The table, one row per built-in adapter and the plain one. An ACP row's server and approvals
 /// ride the session; a per-message row's are checked against its arguments and environment.
 const DECLARED: &[Declared] = &[
-    Declared { id: "claude-code", path: Path::Argv, tool_server: Given::Yes, approvals: Given::Yes, mid_turn_notes: Given::Yes },
-    // `codex exec` can't stop to ask anyone, so a tool is either pre-approved or refused by the
-    // person's own Codex policy (#540); commands stay inside Codex's sandbox.
-    Declared { id: "codex", path: Path::Argv, tool_server: Given::Yes, approvals: Given::No, mid_turn_notes: Given::No },
-    // No server in its arguments and no environment variable for one: a Gemini CLI builder runs
-    // without our tools. Its ACP mode would hand them over, but that isn't the default.
-    Declared { id: "gemini-cli", path: Path::Argv, tool_server: Given::No, approvals: Given::No, mid_turn_notes: Given::No },
     // The server goes in a private `OPENCODE_CONFIG` file the run names (#481); `--auto` decides
     // what it may do by itself.
     Declared { id: "opencode", path: Path::Argv, tool_server: Given::Yes, approvals: Given::No, mid_turn_notes: Given::No },
-    // Run with `--dangerously-skip-permissions`, and nothing hands it our server.
-    Declared { id: "antigravity", path: Path::Argv, tool_server: Given::No, approvals: Given::No, mid_turn_notes: Given::No },
-    Declared { id: "hermes", path: Path::Argv, tool_server: Given::No, approvals: Given::No, mid_turn_notes: Given::No },
-    // Nothing can ask in `-p`, so its changing tools are switched off outside a build instead.
-    Declared { id: "maki", path: Path::Argv, tool_server: Given::No, approvals: Given::No, mid_turn_notes: Given::No },
-    Declared { id: "aider", path: Path::Argv, tool_server: Given::No, approvals: Given::No, mid_turn_notes: Given::No },
-    Declared { id: "copilot", path: Path::Acp, tool_server: Given::Yes, approvals: Given::Yes, mid_turn_notes: Given::No },
-    Declared { id: "grok", path: Path::Acp, tool_server: Given::Yes, approvals: Given::Yes, mid_turn_notes: Given::No },
-    // Its print path gets neither; ACP (`acp = true` on the backend) hands over the server and
-    // its permission requests, but isn't what a run does unless the person turned it on.
-    Declared { id: "devin", path: Path::Argv, tool_server: Given::No, approvals: Given::No, mid_turn_notes: Given::No },
-    // `kimi acp` takes our server in `session/new` and asks with `session/request_permission`;
-    // its print mode (`kimi -p`) has neither, so it isn't used. No live run has checked either yet.
-    Declared { id: "kimi-code", path: Path::Acp, tool_server: Given::Yes, approvals: Given::Yes, mid_turn_notes: Given::No },
-    // Its headless profile takes a patch overlay that holds the server, but no run has checked
-    // that what it wants to do reaches our approval policy.
-    Declared {
-        id: "dsh",
-        path: Path::Argv,
-        tool_server: Given::Yes,
-        approvals: Given::NotYet("its headless profile asks nothing of the host, and no run has checked whether an approval request reaches us"),
-        mid_turn_notes: Given::No,
-    },
     // Any other CLI: the prompt as its last argument, its output streamed as text.
     Declared {
         id: "plain",
@@ -124,7 +94,7 @@ pub fn grants(adapter: &dyn AgentAdapter) -> Grants {
         resume: if adapter.resumes() { Given::Yes } else { Given::No },
         mid_turn_notes: declared(id).map_or(not_stated, |d| d.mid_turn_notes),
         // ACP hands the message over in the session, so no command line is involved either way. A
-        // message file is written only on this computer: over SSH it still goes in argv.
+        // message file is written on this computer, where the agent runs too.
         long_message: if adapter.prompt_on_stdin() || adapter.reads_message_file() || path == Path::Acp { Given::Yes } else { Given::No },
     }
 }
@@ -264,14 +234,14 @@ mod tests {
     fn the_table_shows_every_adapter_and_the_plain_one() {
         let rows = table(&AgentAdapters::built_in());
         let ids: Vec<&str> = rows.iter().map(|(id, _)| *id).collect();
-        assert!(ids.contains(&"claude-code") && ids.contains(&"codex"), "the built-in adapters are listed");
+        assert!(ids.contains(&"opencode"), "the built-in adapter is listed");
         assert_eq!(ids.last(), Some(&"plain"), "the plain adapter comes last");
         assert_eq!(ids.len(), adapters().len() + 1, "one row per adapter, and the plain one");
-        let claude = rows.iter().find(|(id, _)| *id == "claude-code").map(|(_, g)| *g).expect("Claude Code's row");
+        let opencode = rows.iter().find(|(id, _)| *id == "opencode").map(|(_, g)| *g).expect("OpenCode's row");
         assert_eq!(
-            claude,
-            Grants { tool_server: Given::Yes, approvals: Given::Yes, resume: Given::Yes, mid_turn_notes: Given::Yes, long_message: Given::Yes },
-            "Claude Code gets everything today; the other rows are what to bring up to it"
+            opencode,
+            Grants { tool_server: Given::Yes, approvals: Given::No, resume: Given::No, mid_turn_notes: Given::No, long_message: Given::Yes },
+            "OpenCode gets our tools through its config file, decides for itself with --auto, and takes its message on stdin"
         );
     }
 }

@@ -92,7 +92,7 @@ pub fn agent_model_picker(ui: &mut Ui, picker: &mut AgentModelPicker) -> bool {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Choice {
     pub name: String,
-    /// What it is, in a few words ("Agent app", "Anthropic (Claude API) · claude-…").
+    /// What it is, in a few words ("Agent app", "Local server · qwen3…").
     pub detail: String,
     /// Found on this computer and not set up yet: it's set up when a build starts with it.
     pub found: bool,
@@ -107,15 +107,12 @@ fn detail(b: &BackendConfig) -> String {
 }
 
 impl CraftApp {
-    /// Agent apps found on this computer that aren't set up yet (they need no key). A host from
-    /// `~/.ssh/config` is added in Settings → AI first, where it's checked; it isn't set up from
-    /// this picker.
+    /// Agent apps found on this computer that aren't set up yet (they need no key).
     fn found_agents(&self) -> impl Iterator<Item = &BackendConfig> {
         self.detected
             .iter()
             .flatten()
-            .filter(|d| d.suggestion.kind == BackendKind::AgentCli && !d.needs_key)
-            .filter(|d| d.suggestion.ssh_host.as_deref().is_none_or(|h| h.trim().is_empty()))
+            .filter(|d| d.suggestion.kind == BackendKind::AgentCli)
             .map(|d| &d.suggestion)
             .filter(|s| !craft_anything_ai::is_on(&self.backends, &s.name))
     }
@@ -159,7 +156,7 @@ impl CraftApp {
         // Saved but switched off (#423): turn it on, keeping its program and folder, rather than
         // saving a second copy over it.
         let saved = self.backends.iter().any(|b| b.name == found.name);
-        let done = if saved { self.hub.set_enabled(&found.name, true).map(|_| ()) } else { self.hub.add_backend(found.clone(), None) };
+        let done = if saved { self.hub.set_enabled(&found.name, true).map(|_| ()) } else { self.hub.add_backend(found.clone()) };
         match done {
             Ok(()) => {
                 match self.backends.iter_mut().find(|b| b.name == found.name) {
@@ -208,11 +205,7 @@ impl CraftApp {
             }
         };
         let model = context.backend.options.cli_model.clone();
-        let thinking = context
-            .backend
-            .options
-            .cli_thinking
-            .or_else(|| context.backend.options.cli_reasoning_effort.and_then(|value| craft_anything_ai::Effort::parse(value.as_str())));
+        let thinking = context.backend.options.cli_thinking;
         self.load_agent_model_catalog(context, model, thinking);
     }
 
@@ -250,50 +243,11 @@ impl CraftApp {
     /// Use `model` for an AI from now on.
     pub fn set_model(&mut self, name: &str, model: &str) {
         self.model_picker = None;
-        if let Some(state) = self.model_tuning.get_mut(name) {
-            state.saving = true;
-        }
         let (hub, name, model) = (self.hub.clone(), name.to_string(), model.to_string());
-        let backend = name.clone();
-        let job = self.jobs.spawn(tr("Change an AI's model"), false, move |_| {
+        self.jobs.spawn(tr("Change an AI's model"), false, move |_| {
             let result = hub.set_model(&name, &model).map(|_| crate::read_backends(&hub));
             Ok(crate::Done::ModelChanged { name, result })
         });
-        self.model_save_jobs.insert(backend, job);
-    }
-
-    /// Populate the persistent model controls on a worker, once for each backend/model pair.
-    pub fn pick_model_options(&mut self, name: &str) {
-        let options = self.backend_options.get(name).cloned().unwrap_or_default();
-        self.model_tuning.insert(
-            name.into(),
-            crate::ModelTuningDraft {
-                backend: name.into(),
-                cli_model: options.cli_model.clone(),
-                choices: None,
-                context: options.cli_context,
-                saving: false,
-                error: None,
-            },
-        );
-        let (hub, name, cli_model) = (self.hub.clone(), name.to_string(), options.cli_model);
-        self.jobs.spawn(tr("Load model options"), false, move |_| {
-            let result = hub.model_tuning(&name);
-            Ok(crate::Done::ModelTuning { name, cli_model, result })
-        });
-    }
-
-    pub fn set_model_options(&mut self, params: craft_anything_ai::model_options::SetModelOptions) {
-        if let Some(state) = self.model_tuning.get_mut(&params.backend) {
-            state.saving = true;
-        }
-        let hub = self.hub.clone();
-        let backend = params.backend.clone();
-        let job = self.jobs.spawn(tr("Set model options"), false, move |_| {
-            let result = hub.set_model_options(&params).map(|_| crate::read_backends(&hub));
-            Ok(crate::Done::ModelOptionsSaved { result })
-        });
-        self.model_save_jobs.insert(backend, job);
     }
 
     /// How hard an AI thinks from now on (`None`: its usual level).
@@ -323,18 +277,18 @@ impl CraftApp {
         })
     }
 
-    /// Connect the server in Settings → AI's address form. Its key goes to the keychain; the form
-    /// keeps what was typed until it's added, so a mistake can be fixed.
+    /// Connect the server in Settings → AI's address form. The form keeps what was typed until
+    /// it's added, so a mistake can be fixed.
     pub fn add_server(&mut self) {
         let hub = self.hub.clone();
         let f = &self.server_form;
-        let (name, address, model, key) = (f.name.trim().to_string(), f.address.clone(), f.model.trim().to_string(), Some(f.key.clone()));
+        let (name, address, model) = (f.name.trim().to_string(), f.address.clone(), f.model.trim().to_string());
         let choices = self.backend_choices;
         let shown = name.clone();
         let job = self.jobs.spawn(trf("Connect {name}", &[("name", &name)]), true, move |j| {
-            let result = hub.add_server_until(&name, &address, Some(model.as_str()).filter(|m| !m.is_empty()), key, &j.cancel).map(|_| ());
+            let result = hub.add_server_until(&name, &address, Some(model.as_str()).filter(|m| !m.is_empty()), &j.cancel).map(|_| ());
             let address = address.trim().to_string();
-            Ok(crate::Done::BackendAdded { name, result, choices, address, submitted_command: None })
+            Ok(crate::Done::BackendAdded { name, result, choices, address })
         });
         self.server_form.connecting = Some((job, shown, std::time::Instant::now()));
     }
@@ -342,9 +296,6 @@ impl CraftApp {
     /// Run an agent app from this program (`None`: find it by its usual name again).
     pub fn set_agent_program(&mut self, name: &str, program: Option<String>) {
         self.agent_model_picker = None;
-        // The suggestion field caches what was typed by backend name. A new program means that
-        // cached command is stale: drop it so the field reloads the saved command.
-        self.state.remote_commands.remove(name);
         let (hub, name) = (self.hub.clone(), name.to_string());
         self.jobs.spawn(tr("Set an AI's program"), false, move |_| {
             hub.set_command(&name, program.as_deref()).map_err(|e| e.message)?;
@@ -386,7 +337,7 @@ pub fn built_by(app: &mut CraftApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     let Some(default) = app.default_builder() else {
         icons::show(ui, "triangle-alert", theme::icon::MD, t.warning);
-        ui.label(RichText::new(tr("Building needs a coding agent such as Claude Code, or an AI with an API key.")).size(theme::BODY).color(t.text_dim));
+        ui.label(RichText::new(tr("Building needs a coding agent on this computer, or a local model server.")).size(theme::BODY).color(t.text_dim));
         if widgets::link(ui, "Set one up").clicked() {
             app.need_builder(false);
         }
@@ -435,7 +386,7 @@ pub fn need_builder_modal(app: &mut CraftApp, ui: &mut Ui, start: bool, close: &
             ui.add(
                 egui::Label::new(
                     RichText::new(tr(
-                        "Building needs a coding agent on this computer (Claude Code, Codex or Gemini CLI: install one and sign in to it once in its own window), or an AI with an API key. Craft Anything never sees your account.",
+                        "Building needs a coding agent on this computer (install one and sign in to it once in its own window), or a local model server such as Ollama. Craft Anything never sees your account.",
                     ))
                     .color(t.text_dim),
                 )
@@ -450,23 +401,8 @@ pub fn need_builder_modal(app: &mut CraftApp, ui: &mut Ui, start: bool, close: &
             ui.add(crate::widgets::Spinner::new().color(t.accent));
             ui.label(RichText::new(tr("Looking on this computer…")).color(t.text_dim));
         });
-    } else {
-        if found.is_empty() {
-            ui.label(RichText::new(tr("No coding agent was found on this computer yet.")).color(t.text_dim));
-        }
-        // Agents on other computers (from `~/.ssh/config`) are offered without checking them, so
-        // they don't make the hints about this one any less true.
-        let hints = if found.iter().all(|b| b.ssh_host.as_deref().is_some_and(|h| !h.trim().is_empty())) { &app.detect_hints[..] } else { &[] };
-        for hint in hints {
-            match hint {
-                craft_anything_ai::detect::DetectHint::ClaudeDesktopWithoutCli { .. } => ui.add(
-                    egui::Label::new(
-                        RichText::new(tr("The Claude desktop app is installed, but building needs Claude Code, its separate command-line tool. Install Claude Code, sign in to it once in a terminal, then look again.")).color(t.text_dim),
-                    )
-                    .wrap(),
-                ),
-            };
-        }
+    } else if found.is_empty() {
+        ui.label(RichText::new(tr("No coding agent was found on this computer yet.")).color(t.text_dim));
     }
     for b in found {
         widgets::panel(&t).show(ui, |ui| {
@@ -498,7 +434,7 @@ pub fn need_builder_modal(app: &mut CraftApp, ui: &mut Ui, start: bool, close: &
         if !app.detecting && widgets::secondary(ui, Some("radar"), "Look again").on_hover_text(tr("After installing one, look for it again.")).clicked() {
             app.detect_backends();
         }
-        if widgets::secondary(ui, Some("key-round"), "Use an API key…").clicked() {
+        if widgets::secondary(ui, Some("server"), "Add an AI in Settings…").clicked() {
             *close = true;
             app.state.settings_open = true;
             app.state.settings_tab = crate::state::SettingsTab::Ai;
@@ -518,25 +454,19 @@ mod tests {
     use craft_anything_ai::Detected;
     use craft_anything_engine::Mode;
 
+    /// An agent app found on this computer is offered as a builder, and is the default when nothing
+    /// else is set up; one that's already set up isn't offered again.
     #[test]
-    fn an_ssh_host_is_added_in_settings_not_from_the_builder_picker() {
+    fn a_found_agent_builds_and_is_the_default() {
         let mut app = demo::app(demo::engine(Mode::Beginner, true));
-        let agent = |name: &str, host: Option<&str>| Detected {
-            suggestion: BackendConfig {
-                name: name.into(),
-                kind: BackendKind::AgentCli,
-                model: "claude-code".into(),
-                base_url: None,
-                ssh_host: host.map(str::to_string),
-                enabled: true,
-            },
+        let agent = |name: &str| Detected {
+            suggestion: BackendConfig { name: name.into(), kind: BackendKind::AgentCli, model: "opencode".into(), base_url: None, enabled: true },
             reason: String::new(),
-            needs_key: false,
         };
-        app.detected = Some(vec![agent("Claude Code on pi5", Some("pi5")), agent("Claude Code", None)]);
+        app.detected = Some(vec![agent("OpenCode")]);
         let choices: Vec<String> = app.builder_choices().into_iter().map(|c| c.name).collect();
-        assert!(choices.contains(&"Claude Code".to_string()), "an agent on this computer builds: {choices:?}");
-        assert!(!choices.contains(&"Claude Code on pi5".to_string()), "an SSH host is added in Settings first: {choices:?}");
-        assert_ne!(app.default_builder().as_deref(), Some("Claude Code on pi5"), "the remote host isn't the default builder");
+        assert!(choices.contains(&"OpenCode".to_string()), "an agent on this computer builds: {choices:?}");
+        app.backends.clear();
+        assert_eq!(app.default_builder().as_deref(), Some("OpenCode"), "a found agent is the default builder");
     }
 }

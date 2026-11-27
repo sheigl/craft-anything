@@ -111,59 +111,118 @@ pub(crate) fn query_args(options: &BackendOptions) -> Result<Vec<String>, ToolEr
     Ok(args)
 }
 
-/// Select the configured executable and catalogue location, quoting SSH arguments for the remote shell.
-/// Local queries use the supplied directory or current directory; SSH queries expand remote `$PWD`.
+/// Select the configured executable and catalogue location. Queries use the supplied directory or
+/// the current directory.
 fn query_command(config: &BackendConfig, options: &BackendOptions, directory: Option<&Path>) -> Result<(String, Vec<String>), ToolError> {
     let program = super::program_of(config, options)?;
     let mut args = query_args(options)?;
-    match config.ssh_host.as_deref().filter(|h| !h.trim().is_empty()) {
-        Some(host) => {
-            let mut remote = vec![program];
-            remote.extend(args);
-            let mut args = crate::ssh::ssh_args(host, &remote);
-            // Expand only the remote shell's working directory. No local path is sent to SSH.
-            // The operation-id form accepts deep-object query parameters; raw `get` does not.
-            if let Some(command) = args.last_mut() {
-                command.push_str(" --param \"location[directory]=$PWD\"");
-            }
-            Ok(("ssh".into(), args))
-        }
-        None => {
-            let directory = match directory {
-                Some(dir) => dir.to_path_buf(),
-                None => std::env::current_dir().map_err(|e| ToolError::io(".", e))?,
-            };
-            args.extend(["--param".into(), format!("location[directory]={}", directory.display())]);
-            Ok((program, args))
-        }
-    }
+    let directory = match directory {
+        Some(dir) => dir.to_path_buf(),
+        None => std::env::current_dir().map_err(|e| ToolError::io(".", e))?,
+    };
+    args.extend(["--param".into(), format!("location[directory]={}", directory.display())]);
+    Ok((program, args))
 }
 
-/// Prepare an unstarted catalogue process with bounded output, deadlines and a local-only working directory.
+/// Prepare an unstarted catalogue process with bounded output, deadlines and a local working directory.
 pub(crate) fn query_process(config: &BackendConfig, options: &BackendOptions, directory: Option<&Path>) -> Result<Process, ToolError> {
     let (program, args) = query_command(config, options, directory)?;
     let mut process = Process::new(program).args(args);
-    if let Some(dir) = directory.filter(|_| config.ssh_host.as_deref().is_none_or(|h| h.trim().is_empty())) {
+    if let Some(dir) = directory {
         process = process.cwd(dir);
     }
     Ok(process.timeout(Duration::from_secs(20)).idle_timeout(Duration::from_secs(15)).stdout_cap(MAX_OUTPUT).stderr_cap(64 * 1024))
 }
 
-/// Query the selected installation, propagating cancellation, process failures and invalid catalogue errors.
+/// Query the selected installation, propagating cancellation, process failures and invalid
+/// catalogue errors.
 pub(crate) fn discover(config: &BackendConfig, options: &BackendOptions, directory: Option<&Path>, stop: &Stop) -> Result<Vec<AgentModel>, ToolError> {
-    if let Some(models) = from_private_server(config, options, directory, stop)? {
-        return Ok(models);
-    }
-    let query = || query_once(config, options, directory, stop, None);
-    let out = match query() {
-        // A private server can answer before its plugins have started (#1859): ask once more.
-        Err(e) if still_starting(&e) => {
-            pause(stop, STARTING_PAUSE)?;
-            query()?
+    let models = match from_private_server(config, options, directory, stop)? {
+        Some(models) if !models.is_empty() => models,
+        _ => {
+            let query = || query_once(config, options, directory, stop, None);
+            let out = match query() {
+                // A private server can answer before its plugins have started (#1859): ask once more.
+                Err(e) if still_starting(&e) => {
+                    pause(stop, STARTING_PAUSE)?;
+                    query()?
+                }
+                r => r?,
+            };
+            parse_models(&out.stdout)?
         }
-        r => r?,
     };
-    parse_models(&out.stdout)
+    // OpenCode V2's API lists its own providers only: a provider an older config keeps in its
+    // legacy `provider` table (a LiteLLM gateway, for one) is still listed by `opencode models`,
+    // and a run accepts it. So the listing adds those models, and any depth it knows, beside the
+    // V2 catalogue instead of showing the person no way to choose them.
+    let listed = listed_models(config, options, directory, stop)?;
+    Ok(merged(models, listed))
+}
+
+/// `catalogue` with every model only `listed` names added, and the depths `listed` names added to
+/// models both know. Sorted by id, so a picker doesn't jump between reloads.
+fn merged(mut catalogue: Vec<AgentModel>, listed: Vec<AgentModel>) -> Vec<AgentModel> {
+    for model in listed {
+        match catalogue.iter_mut().find(|have| have.id == model.id) {
+            Some(have) => {
+                for depth in model.thinking {
+                    if !have.thinking.contains(&depth) {
+                        have.thinking.push(depth);
+                    }
+                }
+                have.thinking.sort_by_key(|depth| Effort::ALL.iter().position(|d| d == depth));
+            }
+            None => catalogue.push(model),
+        }
+    }
+    for model in &mut catalogue {
+        model.thinking.sort_by_key(|depth| Effort::ALL.iter().position(|d| d == depth));
+    }
+    catalogue.sort_by(|a, b| a.id.cmp(&b.id));
+    catalogue
+}
+
+/// `opencode models`, read as ids (`provider/model`, optionally `#depth`), for providers the V2
+/// model list left out. Empty when the command can't run: it's a fallback, not the requirement.
+fn listed_models(config: &BackendConfig, options: &BackendOptions, directory: Option<&Path>, stop: &Stop) -> Result<Vec<AgentModel>, ToolError> {
+    let program = super::program_of(config, options)?;
+    let mut args = vec!["models".to_string()];
+    args.extend(connection_args(options)?);
+    let mut process = Process::new(program).args(args).timeout(Duration::from_secs(20)).stdout_cap(MAX_OUTPUT).stderr_cap(64 * 1024);
+    if let Some(dir) = directory {
+        process = process.cwd(dir);
+    }
+    let stop = stop.clone();
+    let out = match process.cancel_when(move || stop.is_stopped()).run() {
+        Ok(out) => out,
+        Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+        Err(_) => return Ok(Vec::new()),
+    };
+    Ok(models_from_listing(&out.stdout))
+}
+
+/// `opencode models` prints one `provider/model` per line (an alias keeps its id), with a
+/// `#depth` when it lists a variant; grouped by model, in id order.
+pub(crate) fn models_from_listing(bytes: &[u8]) -> Vec<AgentModel> {
+    let mut models: std::collections::BTreeMap<String, AgentModel> = std::collections::BTreeMap::new();
+    for line in String::from_utf8_lossy(bytes).lines() {
+        let line = line.trim();
+        if line.is_empty() || line.contains(' ') || !line.contains('/') {
+            continue;
+        }
+        let (id, depth) = line.split_once('#').map_or((line, None), |(id, depth)| (id, Some(depth)));
+        let model = models.entry(id.to_string()).or_insert_with(|| AgentModel { id: id.to_string(), name: id.to_string(), thinking: Vec::new() });
+        if let Some(depth) = depth.and_then(Effort::parse)
+            && !model.thinking.contains(&depth)
+        {
+            model.thinking.push(depth);
+        }
+    }
+    for model in models.values_mut() {
+        model.thinking.sort_by_key(|depth| Effort::ALL.iter().position(|d| d == depth));
+    }
+    models.into_values().collect()
 }
 
 /// How long to give OpenCode's plugins before asking again (#1859).
@@ -178,16 +237,18 @@ const CATALOGUE_WAIT: Duration = Duration::from_secs(10);
 /// one private server (`serve` on 127.0.0.1, its own password) is asked until its list arrives, then
 /// stopped. `None` when it doesn't start, as with an OpenCode without `serve`: the one-shot query is used.
 fn from_private_server(config: &BackendConfig, options: &BackendOptions, directory: Option<&Path>, stop: &Stop) -> Result<Option<Vec<AgentModel>>, ToolError> {
-    // shortcut: over SSH the one-shot query stays, so an OpenCode 2.4 there still lists nothing; upgrade with a remote serve.
-    if config.ssh_host.as_deref().is_some_and(|h| !h.trim().is_empty()) || connection_args(options)? != ["--standalone"] {
+    if connection_args(options)? != ["--standalone"] {
         return Ok(None);
     }
     let program = super::program_of(config, options)?;
     let (tx, rx) = std::sync::mpsc::channel();
     let mut serve = Process::new(&program)
         .args(["serve", "--hostname", "127.0.0.1", "--port", "0"])
-        // Without one set, OpenCode makes a password and prints it.
+        // Without one set, OpenCode makes a password and prints it. Both names must go: an
+        // environment with one set (a parent OpenCode session injects both) makes the server keep
+        // it quiet, and the password would never reach us.
         .env_remove("OPENCODE_SERVER_PASSWORD")
+        .env_remove("OPENCODE_PASSWORD")
         .on_stdout_line(move |l| {
             let _ = tx.send(l.to_string());
         })
@@ -262,7 +323,9 @@ fn query_once(
     let stop = stop.clone();
     let mut process = query_process(config, options, directory)?;
     if let Some((password, limit)) = private {
-        process = process.env("OPENCODE_SERVER_PASSWORD", password).timeout(limit).idle_timeout(limit);
+        // OpenCode's `api` client reads `OPENCODE_PASSWORD`; the server's own name is kept too so
+        // either side of a version that renamed it still authenticates.
+        process = process.env("OPENCODE_PASSWORD", password).env("OPENCODE_SERVER_PASSWORD", password).timeout(limit).idle_timeout(limit);
     }
     let out = process
         .cancel_when(move || stop.is_stopped())
@@ -349,11 +412,7 @@ pub fn select_with_stop(context: &ModelContext, model: Option<&str>, thinking: O
     options.cli_model = model.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     options.cli_thinking = thinking;
     if adapter.requires_acp() {
-        options.cli_reasoning_effort = None;
         options.effort = None;
-        if options.cli_model != context.backend.options.cli_model {
-            options.cli_context = None;
-        }
     }
     adapter.validate_model(&context.backend.config, &options, context.directory.as_deref(), stop)?;
     Ok(options)
@@ -401,6 +460,43 @@ mod tests {
         assert_eq!(parse_models(&vec![b' '; MAX_OUTPUT]).unwrap_err().code, ErrorCode::OverLimit);
     }
 
+    /// OpenCode's own listing carries a provider its V2 catalogue leaves out, with variants.
+    #[test]
+    fn the_cli_listing_names_providers_the_v2_catalogue_leaves_out() {
+        let text = b"litellm/desktop.muse-30b\nlitellm/desktop.muse-30b#high\nopenai/gpt-5\nlitellm/desktop.muse-30b#low\nnot a model\n";
+        let models = models_from_listing(text);
+        assert_eq!(models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["litellm/desktop.muse-30b", "openai/gpt-5"]);
+        assert_eq!(models[0].thinking, [Effort::Low, Effort::High]);
+    }
+
+    /// A model the catalogue knows keeps its name and gains the depths the listing names; one only
+    /// the listing knows is added.
+    #[test]
+    fn a_listing_adds_models_beside_the_v2_catalogue() {
+        let catalogue = vec![AgentModel { id: "litellm/one".into(), name: "One".into(), thinking: vec![Effort::High] }];
+        let listed = models_from_listing(b"litellm/one#low\nlitellm/two\nopenai/gpt-5\n");
+        let all = merged(catalogue, listed);
+        assert_eq!(all.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["litellm/one", "litellm/two", "openai/gpt-5"]);
+        assert_eq!(all[0].name, "One", "the catalogue's name is kept");
+        assert_eq!(all[0].thinking, [Effort::Low, Effort::High]);
+    }
+
+    /// A V2 catalogue with no models falls back to `opencode models`, which lists a legacy
+    /// provider's models (a LiteLLM gateway) that the V2 API leaves out.
+    #[cfg(unix)]
+    #[test]
+    fn an_empty_v2_catalogue_falls_back_to_the_agents_own_listing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("opencode");
+        let script = "#!/bin/sh\ncase \"$1\" in\nserve) exit 1;;\napi) echo '{\"data\":[]}';;\nmodels) printf 'litellm/a\\nlitellm/b#high\\n';;\nesac\n";
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let options = BackendOptions { command: Some(program.display().to_string()), ..Default::default() };
+        let models = discover(&config(), &options, Some(dir.path()), &Stop::default()).unwrap();
+        assert_eq!(models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["litellm/a", "litellm/b"]);
+    }
+
     /// Explicit unavailable models and unsupported depths fail instead of silently changing the selection.
     #[test]
     fn a_selection_never_falls_back_to_another_model_or_thinking_depth() {
@@ -420,29 +516,15 @@ mod tests {
 
     /// An isolated local backend for catalogue fixtures.
     fn config() -> BackendConfig {
-        BackendConfig { name: "OpenCode".into(), kind: crate::BackendKind::AgentCli, model: "opencode".into(), base_url: None, ssh_host: None, enabled: true }
+        BackendConfig { name: "OpenCode".into(), kind: crate::BackendKind::AgentCli, model: "opencode".into(), base_url: None, enabled: true }
     }
 
-    /// Discovery preserves the chosen executable and server, omitting run-only flags and local paths over SSH.
+    /// Discovery preserves the chosen executable and server, and passes the folder it queries.
     #[test]
-    fn remote_discovery_uses_the_remote_program_and_connection_context() {
-        let mut cfg = config();
-        cfg.ssh_host = Some("test-box".into());
-        let options = BackendOptions {
-            command: Some("/opt/agent's tools/opencode".into()),
-            args: ["--agent", "build", "--server", "http://localhost:4096"].map(String::from).into(),
-            ..Default::default()
-        };
-        let (program, args) = query_command(&cfg, &options, None).unwrap();
-        assert_eq!(program, "ssh");
-        assert!(args.iter().any(|a| a == "BatchMode=yes"));
-        assert!(args.iter().any(|a| a == "test-box"));
-        assert_eq!(
-            args.last().unwrap(),
-            "'/opt/agent'\\''s tools/opencode' api model.list --server http://localhost:4096 --param \"location[directory]=$PWD\""
-        );
+    fn discovery_uses_the_chosen_program_and_connection_context() {
+        let cfg = config();
+        let options = BackendOptions { args: ["--agent", "build", "--server", "http://localhost:4096"].map(String::from).into(), ..Default::default() };
         // Locally a chosen path must exist: a missing one falls back to an installed `opencode`.
-        cfg.ssh_host = None;
         let folder = tempfile::tempdir().unwrap();
         let chosen = folder.path().join("agent's tools").join("opencode");
         std::fs::create_dir_all(chosen.parent().unwrap()).unwrap();
@@ -452,30 +534,6 @@ mod tests {
         let (program, args) = query_command(&cfg, &options, Some(Path::new("/work/test"))).unwrap();
         assert_eq!(program, chosen);
         assert_eq!(args, ["api", "model.list", "--server", "http://localhost:4096", "--param", "location[directory]=/work/test"]);
-    }
-
-    /// A shell stand-in checks remote directory expansion and quoting of paths with special characters.
-    #[cfg(unix)]
-    #[test]
-    fn a_remote_query_expands_only_the_remote_working_directory() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let remote = dir.path().join("remote & project # one");
-        std::fs::create_dir(&remote).unwrap();
-        let program = dir.path().join("agent's program");
-        std::fs::write(&program, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let mut cfg = config();
-        cfg.ssh_host = Some("test-box".into());
-        let options = BackendOptions { command: Some(program.display().to_string()), ..Default::default() };
-        let (_, args) = query_command(&cfg, &options, Some(Path::new("/local/ignored"))).unwrap();
-        let output = Process::new("sh").arg("-c").arg(args.last().unwrap()).cwd(&remote).timeout(Duration::from_secs(2)).run_checked().unwrap();
-        // The shell resolves aliases in its working directory (macOS /var points to /private/var).
-        let remote = remote.canonicalize().unwrap();
-        assert_eq!(
-            output.stdout_text().lines().collect::<Vec<_>>(),
-            ["api", "model.list", "--standalone", "--param", &format!("location[directory]={}", remote.display())]
-        );
     }
 
     /// #1115: plain `api` starts OpenCode's shared service, which resumes unfinished sessions in other
@@ -522,7 +580,7 @@ mod tests {
         let program = dir.path().join("opencode");
         let busy = r#"{"_tag":"ServiceUnavailableError","message":"Location plugins did not finish activating","service":"plugin"}"#;
         let script = format!(
-            "#!/bin/sh\n[ \"$1\" = serve ] && exit 1\nprintf x >> tries\nif [ ! -f started ]; then touch started; echo '{busy}'; echo 'HTTP 503 Service Unavailable' >&2; exit 1; fi\ncat models.json\n"
+            "#!/bin/sh\n[ \"$1\" = serve ] && exit 1\n[ \"$1\" = models ] && exit 0\nprintf x >> tries\nif [ ! -f started ]; then touch started; echo '{busy}'; echo 'HTTP 503 Service Unavailable' >&2; exit 1; fi\ncat models.json\n"
         );
         std::fs::write(&program, script).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -534,7 +592,7 @@ mod tests {
         std::fs::write(dir.path().join("tries"), "").unwrap();
         std::fs::write(
             &program,
-            format!("#!/bin/sh\n[ \"$1\" = serve ] && exit 1\nprintf x >> tries\necho '{busy}'\necho 'HTTP 503 Service Unavailable' >&2\nexit 1\n"),
+            format!("#!/bin/sh\n[ \"$1\" = serve ] && exit 1\n[ \"$1\" = models ] && exit 0\nprintf x >> tries\necho '{busy}'\necho 'HTTP 503 Service Unavailable' >&2\nexit 1\n"),
         )
         .unwrap();
         let err = discover(&config(), &options, Some(dir.path()), &Stop::default()).unwrap_err();

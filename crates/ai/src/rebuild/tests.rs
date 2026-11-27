@@ -18,8 +18,8 @@ fn choose(request: &str, target: &TargetRef) -> (&'static str, &'static str) {
 fn kind_of(request: &str, target: &TargetRef, stack: &str) -> &'static str {
     KindRegistry::built_in().detect(request, target, stack).unwrap().id()
 }
-fn brief(ws: &Workspace, k: &str, deep: bool, ghidra: bool, editor: Option<&Path>, assets: bool, extra: Option<&str>) -> String {
-    super::brief(kind(k).as_ref(), &BriefCx { ws, deep, ghidra, editor, assets, image_model: None, sees_pictures: true }, extra)
+fn brief(ws: &Workspace, k: &str, deep: bool, ghidra: bool, editor: Option<&Path>, extra: Option<&str>) -> String {
+    super::brief(kind(k).as_ref(), &BriefCx { ws, deep, ghidra, editor, sees_pictures: true }, extra)
 }
 fn refine(k: &str, check: &CheckResult) -> String {
     kind(k).refine(check, true)
@@ -494,42 +494,6 @@ fn engine_stacks_get_their_own_steps_checks_and_play() {
 }
 
 #[test]
-fn games_hear_about_generated_assets_only_when_allowed_and_with_a_key() {
-    let d = tempfile::tempdir().unwrap();
-    let mut ws = Workspace::create(d.path(), "Game", "A snake game", TargetRef::None).unwrap();
-    ws.manifest.stack = "Unity".into();
-    assert!(!brief(&ws, "game", false, false, None, true, None).contains("assets_model_generate"), "a key alone isn't the person's choice");
-    ws.manifest.generate_assets = true;
-    let with = brief(&ws, "game", false, false, None, true, None);
-    assert!(with.contains("assets_model_generate") && with.contains("$5.00") && with.contains("Assets/Generated/"), "{with}");
-    assert!(with.contains("never a recognisable character, logo or brand artwork"));
-    assert!(!brief(&ws, "game", false, false, None, false, None).contains("assets_model_generate"), "no key, no asset tools");
-    assert!(!brief(&ws, "app", false, false, None, true, None).contains("assets_model_generate"), "games only");
-}
-
-#[test]
-fn a_new_project_keeps_the_persons_asset_choice() {
-    let d = tempfile::tempdir().unwrap();
-    let settings = craft_anything_engine::Settings::default();
-    for allow in [false, true] {
-        let ws = project::new_project(&settings, "-", "A snake game", project::Place::In(d.path()), Some("unity"), allow, None).unwrap();
-        assert_eq!(Workspace::open(&ws.root).unwrap().manifest.generate_assets, allow);
-    }
-}
-
-#[test]
-fn the_assets_note_reads_prices_from_the_asset_table() {
-    let d = tempfile::tempdir().unwrap();
-    let ws = Workspace::create(d.path(), "Game", "A snake game", TargetRef::None).unwrap();
-    // The default picture model is Nano Banana Pro ($0.15 a picture).
-    let before = "Realistic assets: you can make them with fal.ai. assets_model_generate makes a textured, game-ready low-poly 3D model (GLB) of one object from a description (about $0.65 each); set faces to the fewest that still look right (about 500-1500 for small props, 2000-5000 for weapons and vehicles, 6000-15000 for main characters) so the game stays fast; assets_image_generate makes a picture (about $0.15) for textures, skies, backgrounds and menu art. This project's asset budget is $5.00 ($0.00 used), so spend it on what the player sees most (the main characters, weapons, vehicles and the level's key props) and use simple shapes for the rest. Save each one inside app/ where the engine loads it (e.g. assets/generated/). Every asset is an original design in the original's style: describe what it is, its shape, materials and colours, never a recognisable character, logo or brand artwork. List each generated file in app/CREDITS.md as made with fal.ai.";
-    assert_eq!(assets_note(&ws, None), before);
-    assert_eq!(assets_note(&ws, Some("no-such-model")), before, "an unknown model quotes the default's prices");
-    let schnell = assets_note(&ws, Some("flux-schnell"));
-    assert!(schnell.contains("(about $0.50 each)") && schnell.contains("a picture (under $0.01)"), "{schnell}");
-}
-
-#[test]
 fn notes_added_while_it_works_reach_the_agent_at_its_next_step() {
     let d = tempfile::tempdir().unwrap();
     let mut ws = Workspace::create(d.path(), "x", "Copy this game", TargetRef::None).unwrap();
@@ -546,9 +510,7 @@ fn notes_added_while_it_works_reach_the_agent_at_its_next_step() {
         editor: None,
         notes: notes.clone(),
         feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),
-        keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
-        assets: false,
         usage: None,
         self_check: None,
         reset_progress_after_notes: false,
@@ -556,7 +518,7 @@ fn notes_added_while_it_works_reach_the_agent_at_its_next_step() {
     };
     assert!(w.added(&mut ws, true, true).is_none(), "nothing added, nothing to say");
     use craft_anything_engine::questions::{self, AskedQuestion};
-    let asked = AskedQuestion { deep: false, ..AskedQuestion::new("where is the score kept".into(), "In src.".into(), true, "Stand-in".into(), None, 0) };
+    let asked = AskedQuestion { deep: false, ..AskedQuestion::new("where is the score kept".into(), "In src.".into(), true, "Stand-in".into(), 0) };
     questions::add(&ws, asked.clone()).unwrap();
     let note = |id, text: &str| Note {
         id,
@@ -596,8 +558,7 @@ fn a_note_carries_the_just_ask_answers_once_and_only_in_their_mode() {
     use craft_anything_engine::questions::{self, AskedQuestion};
     let d = tempfile::tempdir().unwrap();
     let ws = Workspace::create(d.path(), "x", "A thing", TargetRef::None).unwrap();
-    let clean =
-        AskedQuestion { deep: false, ..AskedQuestion::new("where is the score kept".into(), "In src/score.rs.".into(), true, "Stand-in".into(), None, 0) };
+    let clean = AskedQuestion { deep: false, ..AskedQuestion::new("where is the score kept".into(), "In src/score.rs.".into(), true, "Stand-in".into(), 0) };
     questions::add(&ws, clean.clone()).unwrap();
     let (text, carried) = note_with_just_asked("make it blue".into(), &ws, false, &[]);
     assert!(text.contains("where is the score kept") && text.contains("make it blue"), "{text}");
@@ -610,7 +571,7 @@ fn a_note_carries_the_just_ask_answers_once_and_only_in_their_mode() {
     // A Deep question stays out of a Clean room note.
     questions::add(
         &ws,
-        AskedQuestion { deep: true, ..AskedQuestion::new("what does the original do".into(), "It reads a file.".into(), true, "Stand-in".into(), None, 0) },
+        AskedQuestion { deep: true, ..AskedQuestion::new("what does the original do".into(), "It reads a file.".into(), true, "Stand-in".into(), 0) },
     )
     .unwrap();
     let (clean_note, carried) = note_with_just_asked("make it blue".into(), &ws, true, &[]);
@@ -624,8 +585,7 @@ fn a_note_written_for_the_hook_carries_its_answers() {
     use craft_anything_engine::questions::{self, AskedQuestion};
     let d = tempfile::tempdir().unwrap();
     let ws = Workspace::create(d.path(), "x", "A thing", TargetRef::None).unwrap();
-    let asked =
-        AskedQuestion { deep: false, ..AskedQuestion::new("where is the score kept".into(), "In src/score.rs.".into(), true, "Stand-in".into(), None, 0) };
+    let asked = AskedQuestion { deep: false, ..AskedQuestion::new("where is the score kept".into(), "In src/score.rs.".into(), true, "Stand-in".into(), 0) };
     questions::add(&ws, asked.clone()).unwrap();
     let (_tx, rx) = std::sync::mpsc::channel();
     let feed = Arc::new(Mutex::new(feed::FeedLog::open(&ws)));
@@ -693,9 +653,7 @@ fn notes_worker(ws: &Workspace, run: &RebuildRun) -> Worker {
         editor: None,
         notes: run.notes.clone(),
         feed: run.feed.clone(),
-        keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
-        assets: false,
         usage: None,
         self_check: None,
         reset_progress_after_notes: false,
@@ -750,14 +708,14 @@ fn a_note_left_before_a_stop_keeps_it_across_a_restart() {
 fn pictures_of_the_original_reach_the_builder() {
     let d = tempfile::tempdir().unwrap();
     let ws = Workspace::create(d.path(), "Game", "Copy this game", TargetRef::None).unwrap();
-    assert!(!brief(&ws, "game", false, false, None, false, None).contains("reference/picture"));
+    assert!(!brief(&ws, "game", false, false, None, None).contains("reference/picture"));
     assert!(pictures_reminder(&ws, true).is_empty());
     let pic = d.path().join("shot.webp");
     std::fs::write(&pic, "x").unwrap();
     ws.add_references(&[pic]).unwrap();
-    let b = brief(&ws, "game", false, false, None, false, None);
+    let b = brief(&ws, "game", false, false, None, None);
     assert!(b.contains("reference/picture-1.webp") && b.contains("--screenshot"), "{b}");
-    assert!(!brief(&ws, "website", false, false, None, false, None).contains("--screenshot"), "websites are photographed for it");
+    assert!(!brief(&ws, "website", false, false, None, None).contains("--screenshot"), "websites are photographed for it");
     assert!(pictures_reminder(&ws, true).contains("1 picture(s)"));
 }
 
@@ -788,32 +746,31 @@ fn said_to_look(text: &str) -> Option<&'static str> {
 /// what to use instead.
 #[test]
 fn a_builder_that_cant_see_is_never_sent_to_a_picture() {
-    let sees_only = |ws: &Workspace, k: &str, deep: bool, assets: bool, sees_pictures: bool| {
-        super::brief(kind(k).as_ref(), &BriefCx { ws, deep, ghidra: false, editor: None, assets, image_model: None, sees_pictures }, None)
+    let sees_only = |ws: &Workspace, k: &str, deep: bool, sees_pictures: bool| {
+        super::brief(kind(k).as_ref(), &BriefCx { ws, deep, ghidra: false, editor: None, sees_pictures }, None)
     };
     let mut checked = 0;
     // Everything a sighted builder is sent, to show the guard's phrases are still what it's told.
     let mut sighted_all = String::new();
     for k in KindRegistry::built_in().ids() {
         for target in ["none", "web", "local"] {
-            for (deep, assets, pics, generated) in (0..16).map(|b| (b & 1 != 0, b & 2 != 0, b & 4 != 0, b & 8 != 0)) {
+            for (deep, pics) in (0..4).map(|b| (b & 1 != 0, b & 2 != 0)) {
                 let d = tempfile::tempdir().unwrap();
                 let t = match target {
                     "web" => TargetRef::Website { url: "https://example.com".into() },
                     "local" => TargetRef::Local { path: d.path().join("orig").join("game.exe") },
                     _ => TargetRef::None,
                 };
-                let mut ws = Workspace::create(d.path(), "P", "Make it", t).unwrap();
-                ws.manifest.generate_assets = generated;
+                let ws = Workspace::create(d.path(), "P", "Make it", t).unwrap();
                 if pics {
                     let p = d.path().join("shot.png");
                     std::fs::write(&p, "x").unwrap();
                     ws.add_references(&[p]).unwrap();
                 }
-                let case = format!("{k} {target} deep={deep} assets={assets} pictures={pics} generated={generated}");
-                let blind = sees_only(&ws, k, deep, assets, false);
+                let case = format!("{k} {target} deep={deep} pictures={pics}");
+                let blind = sees_only(&ws, k, deep, false);
                 assert_eq!(said_to_look(&blind), None, "{case}:\n{blind}");
-                sighted_all.push_str(&sees_only(&ws, k, deep, assets, true));
+                sighted_all.push_str(&sees_only(&ws, k, deep, true));
                 sighted_all.push_str(&pictures_reminder(&ws, true));
                 if pics {
                     assert!(blind.contains("you can't look at pictures") && blind.contains("core_person_ask"), "{case}:\n{blind}");
@@ -839,7 +796,7 @@ fn a_builder_that_cant_see_is_never_sent_to_a_picture() {
         }
         sighted_all.push_str(&kind(k).refine(&c, true));
     }
-    assert!(checked >= 100, "only {checked} cases");
+    assert!(checked >= 3 * 3 * 4, "only {checked} cases");
     sighted_all.push_str(&super::kinds::screenshot::contract(true));
     for phrase in LOOK_AT_A_PICTURE.iter().filter(|p| **p != "now.png) and look at the picture") {
         assert!(sighted_all.contains(phrase), "{phrase:?} is no longer said to any builder: the guard is stale");
@@ -887,14 +844,7 @@ mod typed_retries {
             } else {
                 AgentEvent::TextDelta { text: "Done".into() }
             });
-            self.queued.push(AgentEvent::TurnDone {
-                backend: "scripted".into(),
-                input_tokens: 0,
-                output_tokens: 0,
-                tokens_unknown: false,
-                cost_usd: None,
-                cost_is_estimate: false,
-            });
+            self.queued.push(AgentEvent::TurnDone { backend: "scripted".into(), input_tokens: 0, output_tokens: 0, tokens_unknown: false });
         }
         fn session_id(&self) -> Option<String> {
             self.session.clone()
@@ -938,14 +888,7 @@ mod typed_retries {
     /// Typed setup errors stop at once, even when their text contains a retry hint.
     #[test]
     fn setup_errors_do_not_retry_even_with_a_wait_in_the_message() {
-        for kind in [
-            FailureKind::Authentication,
-            FailureKind::Billing,
-            FailureKind::MissingProgram,
-            FailureKind::ToolsUnavailable,
-            FailureKind::Configuration,
-            FailureKind::Unknown,
-        ] {
+        for kind in [FailureKind::Authentication, FailureKind::Billing, FailureKind::MissingProgram, FailureKind::Configuration, FailureKind::Unknown] {
             let dir = tempfile::tempdir().unwrap();
             let mut ws = Workspace::create(dir.path(), "x", "Build a thing", TargetRef::None).unwrap();
             let mut worker = check_worker(&ws, false);
@@ -1112,14 +1055,7 @@ mod typed_retries {
                 vec![if std::mem::take(&mut self.first_poll) {
                     AgentEvent::Error { message: "The provider is rate limited.".into(), remediation: None, log: None }
                 } else {
-                    AgentEvent::TurnDone {
-                        backend: "scripted".into(),
-                        input_tokens: 0,
-                        output_tokens: 0,
-                        tokens_unknown: false,
-                        cost_usd: None,
-                        cost_is_estimate: false,
-                    }
+                    AgentEvent::TurnDone { backend: "scripted".into(), input_tokens: 0, output_tokens: 0, tokens_unknown: false }
                 }]
             }
             fn last_failure(&self) -> Option<TurnFailure> {
@@ -1223,14 +1159,7 @@ mod typed_retries {
         let program = ws.root.join("agent-stand-in.sh");
         std::fs::write(&program, script).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let config = crate::BackendConfig {
-            name: "Scripted CLI".into(),
-            kind: BackendKind::AgentCli,
-            model: model.into(),
-            base_url: None,
-            ssh_host: None,
-            enabled: true,
-        };
+        let config = crate::BackendConfig { name: "Scripted CLI".into(), kind: BackendKind::AgentCli, model: model.into(), base_url: None, enabled: true };
         let options = crate::BackendOptions { command: Some(program.display().to_string()), timeout_secs: Some(10), ..Default::default() };
         let mut spec = CliSpec::new(config, options, false, None);
         spec.project = Some(ws.root.clone());
@@ -1239,81 +1168,22 @@ mod typed_retries {
     }
 
     #[cfg(unix)]
-    /// A failed required tool server stops the owned CLI instead of resuming its session.
-    #[test]
-    fn a_failed_required_tool_server_stops_the_owned_cli_without_resuming_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut ws = Workspace::create(dir.path(), "x", "Build a thing", TargetRef::None).unwrap();
-        let mut worker = check_worker(&ws, false);
-        let (tx, rx) = std::sync::mpsc::channel();
-        worker.tx = tx;
-        let mut cli = executable_cli(
-            &ws,
-            "claude-code",
-            concat!(
-                "#!/bin/sh\ncat >/dev/null\nprintf 'attempt\\n' >> attempts\n",
-                "printf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"cannot-build\",\"mcp_servers\":[{\"name\":\"craft-anything\",\"status\":\"failed\"}]}'\n",
-                "sleep 5\nprintf 'unreachable' > continued-without-tools\n"
-            ),
-        );
-        let error = worker.turn_with_wait(&mut ws, &mut cli, "Build the app", true, None, |_, _| panic!("missing tools must not be retried")).unwrap_err();
-        assert!(error.message.contains("tools did not start"), "{error:?}");
-        assert_eq!(cli.last_failure().unwrap().kind, FailureKind::ToolsUnavailable);
-        assert!(!cli.is_busy());
-        assert_eq!(std::fs::read_to_string(ws.root.join("attempts")).unwrap(), "attempt\n");
-        assert!(!ws.root.join("continued-without-tools").exists(), "the owned child was stopped at the failed init");
-        assert_eq!(rx.try_iter().filter(|e| matches!(e, RunEvent::Agent(AgentEvent::TurnDone { .. }))).count(), 1);
-    }
-
-    #[cfg(unix)]
-    /// A plain CLI's non-zero exit is retried by resuming the session it saved.
-    #[test]
-    fn a_plain_nonzero_cli_exit_resumes_its_saved_session() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut ws = Workspace::create(dir.path(), "x", "Build a thing", TargetRef::None).unwrap();
-        let mut worker = check_worker(&ws, false);
-        let (tx, rx) = std::sync::mpsc::channel();
-        worker.tx = tx;
-        let mut cli = executable_cli(
-            &ws,
-            "claude-code",
-            concat!(
-                "#!/bin/sh\ncat >> prompts\nprintf '\\n' >> prompts\nprintf 'attempt\\n' >> attempts\n",
-                "case \" $* \" in *\" --resume interrupted-session \"*)\n",
-                "printf '%s\\n' '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Built after the interruption\"}]}}'\n",
-                "printf '%s\\n' '{\"type\":\"result\",\"is_error\":false,\"result\":\"Built after the interruption\"}'\nexit 0;; esac\n",
-                "printf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"interrupted-session\"}'\nexit 1\n"
-            ),
-        );
-        let mut waits = Vec::new();
-        let result = worker.turn_with_wait(&mut ws, &mut cli, "Make a notes app", true, None, |_, seconds| {
-            waits.push(seconds);
-            Ok(())
-        });
-        assert_eq!(std::fs::read_to_string(ws.root.join("attempts")).unwrap(), "attempt\nattempt\n", "a plain nonzero exit must resume the reported session");
-        assert_eq!(result.unwrap(), "Built after the interruption");
-        assert_eq!(waits, [30]);
-        assert_eq!(std::fs::read_to_string(ws.root.join("prompts")).unwrap(), format!("Make a notes app\n{}\n", crate::failure::CONTINUE_TURN));
-        assert_eq!(cli.session_id().as_deref(), Some("interrupted-session"));
-        assert!(cli.last_failure().is_none(), "successful recovery clears the process failure");
-        assert!(!cli.is_busy());
-        assert_eq!(rx.try_iter().filter(|e| matches!(e, RunEvent::Agent(AgentEvent::TurnDone { .. }))).count(), 2);
-    }
-
-    #[cfg(unix)]
-    /// A typed setup error is reported ahead of a non-zero exit.
+    /// A typed setup error is reported ahead of a non-zero exit, and never retried.
     #[test]
     fn typed_cli_setup_errors_take_precedence_over_a_nonzero_exit() {
-        for (code, kind) in
-            [("authentication_failed", FailureKind::Authentication), ("billing_error", FailureKind::Billing), ("model_not_found", FailureKind::Configuration)]
-        {
+        for (error, kind) in [
+            (json!({"name": "ProviderAuthError", "data": {"message": "Please retry in 1s."}}), FailureKind::Authentication),
+            (json!({"name": "APIError", "data": {"statusCode": 402, "message": "Please retry in 1s."}}), FailureKind::Billing),
+            (json!({"name": "APIError", "data": {"statusCode": 400, "message": "Please retry in 1s."}}), FailureKind::Configuration),
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let mut ws = Workspace::create(dir.path(), "x", "Build a thing", TargetRef::None).unwrap();
             let mut worker = check_worker(&ws, false);
-            let error = json!({"type":"assistant","error":code,"message":{"content":[{"type":"text","text":"Please retry in 1s."}]}});
-            let script = format!("#!/bin/sh\ncat >/dev/null\nprintf 'attempt\\n' >> attempts\nprintf '%s\\n' '{error}'\nexit 1\n");
-            let mut cli = executable_cli(&ws, "claude-code", &script);
-            let result = worker.turn_with_wait(&mut ws, &mut cli, "Make a notes app", true, None, |_, _| panic!("typed setup failures must not retry"));
+            let script = format!(
+                "#!/bin/sh\nif [ \"$2\" = '--help' ]; then printf '%s\\n' '--format --standalone'; exit 0; fi\ncat >/dev/null\nprintf 'attempt\\n' >> attempts\nprintf '%s\\n' '{{\"type\":\"error\",\"error\":{error}}}'\nexit 1\n"
+            );
+            let mut cli = executable_cli(&ws, "opencode", &script);
+            let result = worker.turn_with_wait(&mut ws, &mut cli, "Make a notes app", true, None, |_, _| panic!("a typed setup failure must not retry"));
             assert!(result.is_err(), "{kind:?}");
             assert_eq!(cli.last_failure().unwrap().kind, kind);
             assert_eq!(std::fs::read_to_string(ws.root.join("attempts")).unwrap(), "attempt\n");
@@ -1391,8 +1261,8 @@ mod typed_retries {
 fn games_get_the_mechanics_sheet_and_decompile_only_in_deep_mode() {
     let d = tempfile::tempdir().unwrap();
     let ws = Workspace::create(d.path(), "Game", "Copy this game", TargetRef::Local { path: d.path().join("game.exe") }).unwrap();
-    let deep = brief(&ws, "game", true, false, None, false, None);
-    let clean = brief(&ws, "game", false, false, None, false, None);
+    let deep = brief(&ws, "game", true, false, None, None);
+    let clean = brief(&ws, "game", false, false, None, None);
     for b in [&deep, &clean] {
         assert!(b.contains("MECHANICS.md"), "{b}");
     }
@@ -1417,35 +1287,22 @@ fn games_get_the_mechanics_sheet_and_decompile_only_in_deep_mode() {
     assert!(deep.contains("decompile the program before you estimate anything") && deep.contains("only after you looked for it in the code"));
     // It says which decompiler it really has.
     assert!(deep.contains("Ghidra isn't installed") && deep.contains("built-in decompiler"));
-    // Generated assets replace the original's art; its sounds and the rest still come from the game.
-    let mut gen_ws = ws.clone();
-    gen_ws.manifest.generate_assets = true;
-    let generated = brief(&gen_ws, "game", true, false, None, true, None);
-    assert!(generated.contains("instead of copying the original's") && generated.contains("Realistic assets"), "{generated}");
-    assert!(!generated.contains("Art, sounds, models") && generated.contains("Sounds, music, fonts, animations and maps"), "{generated}");
-    // Clean room with generated assets: generated art, the rest its own; still nothing copied.
-    let generated = brief(&gen_ws, "game", false, false, None, true, None);
-    assert!(
-        generated.contains("take nothing from the original game's files") && generated.contains("with assets_model_generate and assets_image_generate"),
-        "{generated}"
-    );
-    assert!(generated.contains("Realistic assets") && !generated.contains("original game's own files"), "{generated}");
-    let with_ghidra = brief(&ws, "game", true, true, None, false, None);
+    let with_ghidra = brief(&ws, "game", true, true, None, None);
     assert!(with_ghidra.contains("reads the code with Ghidra") && with_ghidra.contains("never skip decompiling") && !with_ghidra.contains("isn't installed"));
     // An app rebuilt from a program gets the same rule in Deep mode, and only then.
-    let app = brief(&ws, "app", true, true, None, false, None);
+    let app = brief(&ws, "app", true, true, None, None);
     assert!(app.contains("decompile the program before you estimate anything") && app.contains("features the person asked for"), "{app}");
-    assert!(!brief(&ws, "app", false, true, None, false, None).contains("decompile the program before"));
+    assert!(!brief(&ws, "app", false, true, None, None).contains("decompile the program before"));
     assert!(!clean.contains("Ghidra"), "Clean room never mentions Ghidra");
     // Without a target there is nothing to decompile or license; the sheet still helps.
     let none = Workspace::create(d.path(), "Fresh", "a snake game", TargetRef::None).unwrap();
-    let b = brief(&none, "game", true, true, None, false, None);
+    let b = brief(&none, "game", true, true, None, None);
     assert!(b.contains("MECHANICS.md") && !b.contains("decompile") && !b.contains("CREDITS.md"));
     // Every game, the snake demo too, plays its core loop for the self-test check.
     for b in [&b, &deep, &clean] {
         assert!(b.contains(kinds::self_test::SELF_TEST_CONTRACT), "{b}");
     }
-    assert!(!brief(&ws, "app", false, false, None, false, None).contains("MECHANICS.md"), "apps get the sheet only in Deep mode");
+    assert!(!brief(&ws, "app", false, false, None, None).contains("MECHANICS.md"), "apps get the sheet only in Deep mode");
 }
 
 /// What a person typed in the app when the clone came out in Vite without shadcn.
@@ -1457,15 +1314,15 @@ fn a_named_stack_and_component_library_reach_the_builder() {
     let web = TargetRef::Website { url: "https://example.com".into() };
     let mut ws = Workspace::create(d.path(), "ex", SAID_NEXT_SHADCN, web.clone()).unwrap();
     ws.manifest.stack = choose(SAID_NEXT_SHADCN, &web).1.into();
-    let b = brief(&ws, "website", false, false, None, false, None);
+    let b = brief(&ws, "website", false, false, None, None);
     assert!(b.contains("Use Next.js") && b.contains("output: 'export'") && b.contains("app/out") && !b.contains("Vite"), "{b}");
     assert!(b.contains("shadcn/ui components") && b.contains("npx shadcn@latest init --yes --defaults"), "{b}");
     // Without the library in the request, no shadcn; with a stack it doesn't fit, none either.
     ws.manifest.request = "Clone this website in Next.js".into();
-    assert!(!brief(&ws, "website", false, false, None, false, None).contains("shadcn"));
+    assert!(!brief(&ws, "website", false, false, None, None).contains("shadcn"));
     ws.manifest.request = "A tool in python with shadcn".into();
     ws.manifest.stack = "Python".into();
-    assert!(!brief(&ws, "app", false, false, None, false, None).contains("shadcn@latest"));
+    assert!(!brief(&ws, "app", false, false, None, None).contains("shadcn@latest"));
 }
 
 #[test]
@@ -1473,7 +1330,7 @@ fn prompts_carry_the_request_rules_and_measurements() {
     let d = tempfile::tempdir().unwrap();
     let mut ws = Workspace::create(d.path(), "ex", "Clone this website", TargetRef::Website { url: "https://example.com".into() }).unwrap();
     ws.manifest.stack = "React + TypeScript (Vite)".into();
-    let b = brief(&ws, "website", false, false, None, false, Some("make it blue"));
+    let b = brief(&ws, "website", false, false, None, Some("make it blue"));
     assert!(b.contains("Clone this website") && b.contains("https://example.com") && b.contains("core_person_ask") && b.contains("npm run build"));
     assert!(b.contains("make it blue") && b.contains("Never start dev servers"));
     // A part of the request that won't fit is asked about, never dropped silently.
@@ -1487,7 +1344,7 @@ fn prompts_carry_the_request_rules_and_measurements() {
 fn needs_an_agent_app() {
     let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
     let d = tempfile::tempdir().unwrap();
-    let hub = AiHub::with_stores(engine, d.path().join("settings.toml"), crate::KeyStore::file_only(d.path().join("keys.toml")));
+    let hub = AiHub::with_stores(engine, d.path().join("settings.toml"));
     let ws = Workspace::create(d.path(), "x", "y", TargetRef::None).unwrap();
     let dir = notes::notes_dir(&ws.inbox_dir());
     let left = notes::Left { text: "make it blue".into(), shown: "make it blue".into(), pictures: Vec::new(), added: None };
@@ -1549,8 +1406,7 @@ fn a_registered_kind_is_chosen_from_its_words_and_brings_its_checks() {
     let ws = Workspace::create(d.path(), "Deck", "Make slides", TargetRef::None).unwrap();
     let checks = kinds.get("slides").unwrap().checks(&ws);
     assert_eq!(checks.iter().map(|c| c.id()).collect::<Vec<_>>(), ["outline"]);
-    let b =
-        super::brief(&SlidesKind, &BriefCx { ws: &ws, deep: false, ghidra: false, editor: None, assets: false, image_model: None, sees_pictures: true }, None);
+    let b = super::brief(&SlidesKind, &BriefCx { ws: &ws, deep: false, ghidra: false, editor: None, sees_pictures: true }, None);
     assert!(b.contains("What to build: a slide deck."), "{b}");
 }
 
@@ -1562,7 +1418,7 @@ fn every_brief_names_the_records_a_builder_must_not_write() {
     let d = tempfile::tempdir().unwrap();
     for k in ["app", "game", "website"] {
         let ws = Workspace::create(d.path(), k, "A thing", TargetRef::None).unwrap();
-        let b = brief(&ws, k, false, false, None, false, None);
+        let b = brief(&ws, k, false, false, None, None);
         let records = format!("Craft Anything's own records there ({MANIFEST}, {}, everything in inbox/)", craft_anything_engine::feed::FEED_FILE);
         assert!(b.contains(&records), "{k}: {b}");
     }
@@ -1575,7 +1431,7 @@ fn the_brief_puts_the_request_before_the_default_stack() {
     for (k, stack) in [("app", "Rust + egui (eframe)"), ("game", "Unity"), ("website", stacks::BUILDERS_CHOICE)] {
         let mut ws = Workspace::create(d.path(), k, "A music player in Tauri", TargetRef::None).unwrap();
         ws.manifest.stack = stack.into();
-        let b = brief(&ws, k, false, false, Some(Path::new("/ed/Unity")), false, None);
+        let b = brief(&ws, k, false, false, Some(Path::new("/ed/Unity")), None);
         let at = |s: &str| b.find(s).unwrap_or_else(|| panic!("{k}: no {s:?} in {b}"));
         assert!(at("Their request: \"A music player in Tauri\"") < at("How to build it, unless their request says otherwise: "), "{k}");
         assert!(b.contains("Their request comes first. When it says how to build"), "{k}");
@@ -1678,9 +1534,7 @@ fn an_api_backend_builds_with_the_build_tools() {
         editor: None,
         notes: Arc::default(),
         feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),
-        keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
-        assets: false,
         usage: None,
         self_check: None,
         reset_progress_after_notes: false,
@@ -1709,7 +1563,7 @@ fn an_api_backend_builds_with_the_build_tools() {
 #[test]
 fn the_builder_is_an_agent_app_first_then_any_ai_backend() {
     let none = crate::AiConfig::default();
-    assert!(builder_backend(&none, None).unwrap_err().message.contains("API key"));
+    assert!(builder_backend(&none, None).unwrap_err().message.contains("model server"));
 }
 
 #[test]
@@ -1737,7 +1591,7 @@ fn other_pages_of_the_same_site_are_picked_from_its_links() {
     // The brief mentions the other pages only when some were captured.
     let d = tempfile::tempdir().unwrap();
     let ws = Workspace::create(d.path(), "Shop", "Clone it", TargetRef::Website { url: "https://shop.example.com/".into() }).unwrap();
-    let cx = |ws| BriefCx { ws, deep: false, ghidra: false, editor: None, assets: false, image_model: None, sees_pictures: true };
+    let cx = |ws| BriefCx { ws, deep: false, ghidra: false, editor: None, sees_pictures: true };
     // #1590: and it always says how to run the site without Craft Anything.
     assert_eq!(kinds::WebsiteKind.brief_sections(&cx(&ws)), [kinds::website::HOW_TO_RUN]);
     std::fs::create_dir_all(ws.capture_dir()).unwrap();
@@ -1888,9 +1742,7 @@ fn the_mechanics_sheet_is_required_without_claiming_effective_behavior() {
         editor: None,
         notes: Arc::default(),
         feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),
-        keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
-        assets: false,
         usage: None,
         self_check: None,
         reset_progress_after_notes: false,
@@ -2122,37 +1974,16 @@ mod picking_up_a_build {
         std::fs::write(&agent, format!("#!/bin/sh\nfor last; do :; done\nprintf '%s\\n===\\n' \"$last\" >> '{}'\necho Done.\n", prompts.display())).unwrap();
         std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
         let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
-        let hub = AiHub::with_stores(engine, dir.path().join("settings.toml"), crate::KeyStore::file_only(dir.path().join("keys.toml")));
+        let hub = AiHub::with_stores(engine, dir.path().join("settings.toml"));
         let mut cfg = hub.config();
         cfg.upsert(crate::BackendEntry {
-            config: crate::BackendConfig {
-                name: "Stand-in".into(),
-                kind: BackendKind::AgentCli,
-                model: "stand-in".into(),
-                base_url: None,
-                ssh_host: None,
-                enabled: true,
-            },
+            config: crate::BackendConfig { name: "Stand-in".into(), kind: BackendKind::AgentCli, model: "stand-in".into(), base_url: None, enabled: true },
             options: crate::BackendOptions { command: Some(agent.display().to_string()), ..Default::default() },
         });
         hub.engine.session().settings.ai = cfg.to_table().unwrap();
         let projects = dir.path().join("projects");
         std::fs::create_dir_all(&projects).unwrap();
         Bench { _dir: dir, hub, projects, prompts }
-    }
-
-    /// #923: starting a run is what loads the keys, for builders that use this session's tools.
-    #[test]
-    fn a_run_loads_the_saved_asset_keys_into_its_session() {
-        let b = bench();
-        b.hub.set_asset_key("fal", "k-1").unwrap();
-        let ws = Workspace::create(&b.projects, "x", "Build a notes app", TargetRef::None).unwrap();
-        let _ = try_it(&b, &ws);
-        // The run loads them in its own engine; the app's takes them on at its next call.
-        assert!(b.hub.engine.asset_keys_loaded());
-        let _ = b.hub.engine.call("core_session_show", serde_json::Value::Null, CallOptions::new(Caller::Cli));
-        let keys = b.hub.engine.session().ext.get::<craft_anything_engine::tools::asset_tools::AssetKeys>().unwrap_or_default();
-        assert_eq!(keys.get("fal"), Some("k-1"));
     }
 
     fn try_it(b: &Bench, ws: &Workspace) -> (bool, Vec<feed::FeedItem>) {
@@ -2362,7 +2193,7 @@ mod picking_up_a_build {
         let b = bench();
         let ws = worked_on(&b);
         let ask = |q: &str| {
-            questions::add(&ws, AskedQuestion { deep: false, ..AskedQuestion::new(q.into(), "It's in src.".into(), true, "Stand-in".into(), None, 0) }).unwrap()
+            questions::add(&ws, AskedQuestion { deep: false, ..AskedQuestion::new(q.into(), "It's in src.".into(), true, "Stand-in".into(), 0) }).unwrap()
         };
         let say = |m: &str| {
             try_with(&b, &ws, RunOptions { message: Some(m.into()), ..RunOptions::default() });
@@ -2392,7 +2223,7 @@ mod picking_up_a_build {
         let ws = worked_on(&b);
         questions::add(
             &ws,
-            AskedQuestion { deep: false, ..AskedQuestion::new("where is the score kept".into(), "In src.".into(), true, "Stand-in".into(), None, 0) },
+            AskedQuestion { deep: false, ..AskedQuestion::new("where is the score kept".into(), "In src.".into(), true, "Stand-in".into(), 0) },
         )
         .unwrap();
         // As in the test above: a typed failure, which isn't retried after a wait.
@@ -2673,7 +2504,6 @@ mod picking_up_a_build {
                 kind: BackendKind::OpenaiCompatible,
                 model: "scripted".into(),
                 base_url: None,
-                ssh_host: None,
                 enabled: true,
             },
             options: Default::default(),
@@ -2792,7 +2622,6 @@ mod picking_up_a_build {
                         kind: BackendKind::OpenaiCompatible,
                         model: "scripted".into(),
                         base_url: None,
-                        ssh_host: None,
                         enabled: true,
                     },
                     options: Default::default(),
@@ -2828,7 +2657,7 @@ mod picking_up_a_build {
     fn another_agents_session_is_not_continued() {
         let b = bench();
         let mut ws = worked_on(&b);
-        ws.manifest.agent_session_by = Some("claude-code".into());
+        ws.manifest.agent_session_by = Some("other-agent".into());
         ws.save().unwrap();
         let (ok, feed) = try_it(&b, &ws);
         assert!(ok, "{feed:?}");
@@ -2908,37 +2737,40 @@ mod picking_up_a_build {
         }
     }
 
-    /// R2.9: a saved Claude `--resume` or `--continue` that would reuse the project's Deep session
-    /// is refused in Clean room; other agents' sessions, other ids, Deep runs and unrelated
-    /// arguments are left alone.
+    /// R2.9: saved arguments that would reuse the project's Deep session (`--session <its id>` or
+    /// `--continue`) are refused in Clean room; other agents' sessions, other ids, Deep runs and
+    /// unrelated arguments are left alone.
     #[test]
-    fn a_saved_deep_session_in_claude_arguments_is_refused_in_clean_room() {
+    fn a_saved_deep_session_in_agent_arguments_is_refused_in_clean_room() {
         let d = tempfile::tempdir().unwrap();
         let mut ws = Workspace::create(d.path(), "x", "A thing", TargetRef::None).unwrap();
         ws.manifest.agent_session = Some("deep".into());
         ws.manifest.agent_session_deep = Some(true);
         let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert!(refuse_deep_session_reuse_in_clean_room(&ws, "claude-code", &args(&["--resume", "deep"]), false).is_err());
-        assert!(refuse_deep_session_reuse_in_clean_room(&ws, "claude-code", &args(&["--resume=deep"]), false).is_err());
-        assert!(refuse_deep_session_reuse_in_clean_room(&ws, "claude-code", &args(&["-r", "deep"]), false).is_err());
-        assert!(refuse_deep_session_reuse_in_clean_room(&ws, "claude-code", &args(&["--resume", "other"]), false).is_ok());
-        assert!(refuse_deep_session_reuse_in_clean_room(&ws, "claude-code", &args(&["--resume", "deep"]), true).is_ok());
+        assert!(refuse_deep_session_reuse_in_clean_room(&ws, "opencode", &args(&["--session", "deep"]), false).is_err());
+        assert!(refuse_deep_session_reuse_in_clean_room(&ws, "opencode", &args(&["--session=deep"]), false).is_err());
+        assert!(refuse_deep_session_reuse_in_clean_room(&ws, "opencode", &args(&["-s", "deep"]), false).is_err());
+        assert!(refuse_deep_session_reuse_in_clean_room(&ws, "opencode", &args(&["--session", "other"]), false).is_ok());
+        assert!(refuse_deep_session_reuse_in_clean_room(&ws, "opencode", &args(&["--session", "deep"]), true).is_ok());
         assert!(
-            refuse_deep_session_reuse_in_clean_room(&ws, "claude-code", &args(&["--resume", "other", "--resume", "deep"]), false).is_err(),
-            "any saved resume is checked"
+            refuse_deep_session_reuse_in_clean_room(&ws, "opencode", &args(&["--session", "other", "--session", "deep"]), false).is_err(),
+            "any saved session is checked"
         );
-        assert!(refuse_deep_session_reuse_in_clean_room(&ws, "claude-code", &args(&["--continue"]), false).is_err());
-        assert!(refuse_deep_session_reuse_in_clean_room(&ws, "claude-code", &args(&["-c"]), false).is_err());
-        assert!(refuse_deep_session_reuse_in_clean_room(&ws, "claude-code", &args(&["--continue"]), true).is_ok());
-        assert!(refuse_deep_session_reuse_in_clean_room(&ws, "codex", &args(&["--resume", "deep"]), false).is_ok(), "only Claude's flag is checked");
-        ws.manifest.agent_session_by = Some("codex".into());
+        assert!(refuse_deep_session_reuse_in_clean_room(&ws, "opencode", &args(&["--continue"]), false).is_err());
+        assert!(refuse_deep_session_reuse_in_clean_room(&ws, "opencode", &args(&["-c"]), false).is_err());
+        assert!(refuse_deep_session_reuse_in_clean_room(&ws, "opencode", &args(&["--continue"]), true).is_ok());
         assert!(
-            refuse_deep_session_reuse_in_clean_room(&ws, "claude-code", &args(&["--resume", "deep"]), false).is_ok(),
-            "another agent's session isn't Claude's"
+            refuse_deep_session_reuse_in_clean_room(&ws, "my-agent", &args(&["--session", "deep"]), false).is_ok(),
+            "an agent with no adapter of its own is left alone"
+        );
+        ws.manifest.agent_session_by = Some("my-agent".into());
+        assert!(
+            refuse_deep_session_reuse_in_clean_room(&ws, "opencode", &args(&["--session", "deep"]), false).is_ok(),
+            "another agent's session isn't OpenCode's"
         );
         ws.manifest.agent_session_by = None;
         ws.manifest.agent_session_deep = None;
-        assert!(refuse_deep_session_reuse_in_clean_room(&ws, "claude-code", &args(&["--resume", "deep"]), false).is_err(), "a legacy session counts as Deep");
+        assert!(refuse_deep_session_reuse_in_clean_room(&ws, "opencode", &args(&["--session", "deep"]), false).is_err(), "a legacy session counts as Deep");
     }
 
     /// R2.9: the build path itself refuses a saved Deep resume in Clean room and allows it in
@@ -2948,19 +2780,12 @@ mod picking_up_a_build {
         let d = tempfile::tempdir().unwrap();
         let mut ws = Workspace::create(d.path(), "x", "A thing", TargetRef::None).unwrap();
         ws.manifest.agent_session = Some("deep".into());
-        ws.manifest.agent_session_by = Some("claude-code".into());
+        ws.manifest.agent_session_by = Some("opencode".into());
         ws.manifest.agent_session_deep = Some(true);
         ws.save().unwrap();
         let entry = crate::BackendEntry {
-            config: crate::BackendConfig {
-                name: "Claude".into(),
-                kind: BackendKind::AgentCli,
-                model: "claude-code".into(),
-                base_url: None,
-                ssh_host: None,
-                enabled: true,
-            },
-            options: crate::BackendOptions { args: vec!["--resume".into(), "deep".into()], ..Default::default() },
+            config: crate::BackendConfig { name: "OpenCode".into(), kind: BackendKind::AgentCli, model: "opencode".into(), base_url: None, enabled: true },
+            options: crate::BackendOptions { args: vec!["--session".into(), "deep".into()], ..Default::default() },
         };
         let clean = check_worker(&ws, false);
         let err = clean.agent_spec(&ws, &entry, &RunOptions::default()).unwrap_err();
@@ -2972,17 +2797,13 @@ mod picking_up_a_build {
     /// Add the local API backend the transcript tests start.
     fn local_api(b: &Bench) {
         b.hub
-            .add_backend(
-                crate::BackendConfig {
-                    name: "Local".into(),
-                    kind: BackendKind::OpenaiCompatible,
-                    model: "test-model".into(),
-                    base_url: Some("http://127.0.0.1:0/v1".into()),
-                    ssh_host: None,
-                    enabled: true,
-                },
-                None,
-            )
+            .add_backend(crate::BackendConfig {
+                name: "Local".into(),
+                kind: BackendKind::OpenaiCompatible,
+                model: "test-model".into(),
+                base_url: Some("http://127.0.0.1:0/v1".into()),
+                enabled: true,
+            })
             .unwrap();
     }
 
@@ -3226,7 +3047,7 @@ mod picking_up_a_build {
 fn just_ask_is_told_to_the_builder_shortly_and_cut_on_a_character() {
     use craft_anything_engine::questions::AskedQuestion;
     assert_eq!(super::just_asked(&[]), "", "nothing asked, nothing added");
-    let q = |n: usize, answer: String| AskedQuestion::new(format!("question {n}"), answer, true, "Claude".into(), None, 0);
+    let q = |n: usize, answer: String| AskedQuestion::new(format!("question {n}"), answer, true, "OpenCode".into(), 0);
     let mut asked: Vec<_> = (0..7).map(|n| q(n, "short".into())).collect();
     asked.push(q(7, "é".repeat(3000)));
     let told = super::just_asked(&asked);
@@ -3235,7 +3056,7 @@ fn just_ask_is_told_to_the_builder_shortly_and_cut_on_a_character() {
     assert!(told.contains("A: short\n"), "a short one isn't marked as cut");
     // The most a person can ask, five times over, still leaves room on a Windows command line, which
     // counts UTF-16 units: an emoji is two.
-    let longest: Vec<_> = (0..5).map(|_| AskedQuestion::new("😀".repeat(4000), "😀".repeat(100_000), true, "Claude".into(), None, 0)).collect();
+    let longest: Vec<_> = (0..5).map(|_| AskedQuestion::new("😀".repeat(4000), "😀".repeat(100_000), true, "OpenCode".into(), 0)).collect();
     assert!(super::just_asked(&longest).encode_utf16().count() < 20_000);
 }
 
@@ -3258,71 +3079,6 @@ fn a_caught_bug_leaves_a_status_the_person_can_act_on() {
     // A finished run keeps the status the run itself set.
     let (ok, message, paused) = super::run_outcome(Ok(Ok("Ready.".into())), &mut ws);
     assert!(ok && !paused && message == "Ready.");
-}
-
-/// A key removed through one run's engine (`assets_key_remove` refreshes the session it holds)
-/// came back at the next call from the app's older copy, and a run beside it kept spending it
-/// (#943 review). The project hasn't turned on generated assets, so nothing is sent or spent.
-#[test]
-fn a_key_removed_through_a_run_stops_being_spent_by_every_run_and_the_app() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = Engine::shared(craft_anything_engine::testing::session(), Vec::new());
-    let worker = |name: &str| {
-        let ws = Workspace::create(dir.path(), name, "Make a game", TargetRef::None).unwrap();
-        let mut w = check_worker(&ws, false);
-        w.engine = app.for_a_run(craft_anything_engine::testing::session);
-        w.attach(&ws).unwrap();
-        (ws, w)
-    };
-    let ((_, mut a), (ws_b, mut b)) = (worker("a"), worker("b"));
-    let shown = app.session();
-    assert_eq!(shown.project.as_ref().unwrap().root, ws_b.investigation_dir(), "the app still shows the project");
-    // A run in the app's session beside them would post its questions to their inbox (#943 review).
-    assert!(shown.ext.get::<InboxDir>().is_none(), "their inbox stays theirs");
-    drop(shown);
-    // The app asks in a project of its own, as a run working in its session would.
-    let ws_c = Workspace::create(dir.path(), "c", "Make a game", TargetRef::None).unwrap();
-    app.session().ext.insert(Arc::new(InboxDir(ws_c.inbox_dir())));
-    let store = crate::KeyStore::file_only(dir.path().join("keys.toml"));
-    store.set(crate::keys::FAL_KEY, "k-1").unwrap();
-    a.load_asset_keys(&store);
-    b.load_asset_keys(&store);
-    assert!(a.assets && b.assets);
-    let call = |e: &Engine| e.call("assets_image_generate", json!({"prompt": "a crate", "save_as": "crate.png"}), CallOptions::new(Caller::Ui)).err().unwrap();
-    assert_eq!(call(&a.engine).code, ErrorCode::NoPermission, "past the key check");
-
-    store.delete(crate::keys::FAL_KEY).unwrap();
-    crate::keys::refresh_loaded(&mut a.engine.session(), &a.engine, &store);
-    // With no FAL_KEY in this test's environment the key is gone; with one, it stays set up.
-    if std::env::var_os("FAL_KEY").is_none() {
-        for (e, who) in [(&a.engine, "the run that removed it"), (&b.engine, "a run beside it"), (&app, "the app")] {
-            assert_eq!(call(e).code, ErrorCode::BadSettings, "{who} stops spending it, at its next call too");
-        }
-        assert_eq!(call(&a.engine).code, ErrorCode::BadSettings, "the app's older copy doesn't bring it back");
-    }
-
-    // A key saved in the app reaches the runs as well.
-    store.set(crate::keys::FAL_KEY, "k-2").unwrap();
-    crate::keys::refresh_loaded(&mut app.session(), &app, &store);
-    assert_eq!(call(&b.engine).code, ErrorCode::NoPermission);
-}
-
-/// #923: with OpenRouter as the builder, every asset call said "No fal.ai key" with one saved. The
-/// project hasn't turned on generated assets, so nothing is sent or spent.
-#[test]
-fn a_saved_asset_key_gets_an_api_builders_tool_past_the_key_check() {
-    let dir = tempfile::tempdir().unwrap();
-    let ws = Workspace::create(dir.path(), "x", "Make a game", TargetRef::None).unwrap();
-    let mut worker = check_worker(&ws, false);
-    worker.attach(&ws).unwrap();
-    let call =
-        |w: &Worker| w.engine.call("assets_image_generate", json!({"prompt": "a crate", "save_as": "crate.png"}), CallOptions::new(Caller::Ui)).err().unwrap();
-    assert_eq!(call(&worker).code, ErrorCode::BadSettings, "no key loaded yet");
-    let store = crate::KeyStore::file_only(dir.path().join("keys.toml"));
-    store.set(crate::keys::FAL_KEY, "k-1").unwrap();
-    worker.load_asset_keys(&store);
-    assert_eq!(call(&worker).code, ErrorCode::NoPermission);
-    assert!(worker.assets, "the brief and the tools go by the same read");
 }
 
 /// A build attaches its investigation to the app's engine, so it is a project switch like any
@@ -3366,12 +3122,10 @@ pub(crate) fn check_worker(ws: &Workspace, deep: bool) -> Worker {
         editor: None,
         notes: Arc::default(),
         feed: Arc::new(Mutex::new(feed::FeedLog::open(ws))),
-        assets: false,
         usage: None,
         self_check: None,
         reset_progress_after_notes: false,
         taken_in_turn: Vec::new(),
-        keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
     }
 }
@@ -3605,8 +3359,8 @@ fn apps_keep_the_sheet_only_when_deep_mode_decompiles_a_program() {
     let prog = Workspace::create(d.path(), "Tool", "Rebuild this app", TargetRef::Local { path: d.path().join("tool.exe") }).unwrap();
     let ids = AppKind.checks(&prog).iter().map(|c| c.id()).collect::<Vec<_>>();
     assert_eq!(ids, ["build", "app-runs", "app-screenshot", "mechanics"]);
-    assert!(brief(&prog, "app", true, false, None, false, None).contains(kinds::mechanics::MECHANICS_CONTRACT));
-    assert!(!brief(&prog, "app", false, false, None, false, None).contains("app/mechanics.json"), "Clean room doesn't ask for it");
+    assert!(brief(&prog, "app", true, false, None, None).contains(kinds::mechanics::MECHANICS_CONTRACT));
+    assert!(!brief(&prog, "app", false, false, None, None).contains("app/mechanics.json"), "Clean room doesn't ask for it");
 
     // Deep mode on a program: the sheet is checked (and missing here).
     let r = check_worker(&prog, true).run_checks(&prog, &APP_SHEET_ONLY, 1).unwrap();
@@ -3624,11 +3378,11 @@ fn games_are_asked_for_the_sheet_checks_read() {
     let ws = Workspace::create(d.path(), "Arena", "Recreate this game", TargetRef::Local { path: d.path().to_path_buf() }).unwrap();
     let ids = |ws: &Workspace| GameKind.checks(ws).iter().map(|c| c.id()).collect::<Vec<_>>();
     assert_eq!(ids(&ws), ["build", "app-screenshot", "game-self-test", "mechanics", "credits"]);
-    let b = brief(&ws, "game", false, false, None, false, None);
+    let b = brief(&ws, "game", false, false, None, None);
     assert!(b.contains("app/mechanics.json") && b.contains(kinds::mechanics::MECHANICS_CONTRACT), "{b}");
     let web = Workspace::create(d.path(), "Web game", "A game of this site", TargetRef::Website { url: "https://example.com".into() }).unwrap();
     assert_eq!(ids(&web), ["build", "app-screenshot", "game-self-test"], "a website's game has no sheet and no original's files");
-    let web_brief = brief(&web, "game", true, true, None, false, None);
+    let web_brief = brief(&web, "game", true, true, None, None);
     assert!(web_brief.contains(kinds::self_test::SELF_TEST_CONTRACT) && !web_brief.contains("CREDITS.md"), "{web_brief}");
 }
 
@@ -3801,28 +3555,6 @@ fn website_check_compares_the_text_and_names_what_is_missing() {
 }
 
 #[test]
-fn a_resumed_game_builder_hears_the_asset_choice_as_it_is_now() {
-    let d = tempfile::tempdir().unwrap();
-    let mut ws = Workspace::create(d.path(), "Game", "A snake game", TargetRef::None).unwrap();
-    let game = kind("game");
-    fn cx(ws: &Workspace, assets: bool) -> BriefCx<'_> {
-        BriefCx { ws, deep: false, ghidra: false, editor: None, assets, image_model: None, sees_pictures: true }
-    }
-    assert!(game.follow_up_sections(&cx(&ws, true)).is_empty(), "off and never used: nothing to say");
-    // Turned on after the first build, with a key: the follow-up carries the asset note and budget.
-    ws.set_person(|m| m.generate_assets = true).unwrap();
-    let on = game.follow_up_sections(&cx(&ws, true));
-    assert!(on[0].contains("assets_model_generate") && on[0].contains("$5.00"), "{on:?}");
-    assert!(game.follow_up_sections(&cx(&ws, false)).is_empty(), "no key: not offered");
-    // Turned off after some were made: say so.
-    let rec = craft_anything_engine::workspace::AssetRecord { file: "a.glb".into(), kind: "model".into(), prompt: "a crate".into(), cost_usd: 0.5, at_ms: 1 };
-    ws.record_asset(rec).unwrap();
-    ws.set_person(|m| m.generate_assets = false).unwrap();
-    assert!(game.follow_up_sections(&cx(&ws, true))[0].contains("now off"));
-    assert!(kind("website").follow_up_sections(&cx(&ws, true)).is_empty());
-}
-
-#[test]
 fn a_resumed_api_builder_waits_for_the_runs_check() {
     let app = kind("app");
     for prompt in [super::follow_up("bigger title", app.as_ref(), true), continue_prompt(app.as_ref(), true)] {
@@ -3929,17 +3661,7 @@ impl Conversation for ChecksItsWork {
         }
         match self.reply.take() {
             Some(text) => {
-                vec![
-                    AgentEvent::TextDelta { text },
-                    AgentEvent::TurnDone {
-                        backend: "test".into(),
-                        input_tokens: 0,
-                        output_tokens: 0,
-                        tokens_unknown: false,
-                        cost_usd: None,
-                        cost_is_estimate: false,
-                    },
-                ]
+                vec![AgentEvent::TextDelta { text }, AgentEvent::TurnDone { backend: "test".into(), input_tokens: 0, output_tokens: 0, tokens_unknown: false }]
             }
             None => Vec::new(),
         }
@@ -3967,23 +3689,14 @@ fn preparing_the_builders_agent_does_not_lock_up() {
         editor: None,
         notes: Arc::default(),
         feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),
-        keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
-        assets: false,
         usage: None,
         self_check: None,
         reset_progress_after_notes: false,
         taken_in_turn: Vec::new(),
     };
     let entry = crate::BackendEntry {
-        config: crate::BackendConfig {
-            name: "x".into(),
-            kind: crate::BackendKind::AgentCli,
-            model: "claude-code".into(),
-            base_url: None,
-            ssh_host: None,
-            enabled: true,
-        },
+        config: crate::BackendConfig { name: "x".into(), kind: crate::BackendKind::AgentCli, model: "opencode".into(), base_url: None, enabled: true },
         options: Default::default(),
     };
     let (done, finished) = std::sync::mpsc::channel();
@@ -4011,9 +3724,7 @@ fn the_run_answers_the_builders_own_check_during_its_turn() {
         editor: None,
         notes: Arc::default(),
         feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),
-        keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
-        assets: false,
         usage: None,
         self_check: Some((Arc::new(SheetKind), 90.0)),
         reset_progress_after_notes: false,
@@ -4051,9 +3762,7 @@ fn a_stopped_build_answers_the_check_it_took() {
         editor: None,
         notes: Arc::default(),
         feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),
-        keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
-        assets: false,
         usage: None,
         self_check: Some((Arc::new(SheetKind), 90.0)),
         reset_progress_after_notes: false,
@@ -4167,7 +3876,7 @@ fn a_stopped_check_does_not_wait_for_a_busy_session() {
     assert!(took < Duration::from_secs(20), "the stop waited {took:?} for the session");
 }
 
-/// A builder that reads one decompiled function (by its MCP name, as Claude Code calls it) and ends
+/// A builder that reads one decompiled function (by its MCP name, as an agent CLI calls it) and ends
 /// its turn.
 struct Decompiles {
     events: Vec<AgentEvent>,
@@ -4179,7 +3888,7 @@ impl Conversation for Decompiles {
         self.events = vec![
             AgentEvent::ToolStarted { call_id: "1".into(), tool, input: json!({"function": "entry"}) },
             AgentEvent::TextDelta { text: "Read it.".into() },
-            AgentEvent::TurnDone { backend: "test".into(), input_tokens: 0, output_tokens: 0, tokens_unknown: false, cost_usd: None, cost_is_estimate: false },
+            AgentEvent::TurnDone { backend: "test".into(), input_tokens: 0, output_tokens: 0, tokens_unknown: false },
         ];
     }
     fn poll(&mut self) -> Vec<AgentEvent> {
@@ -4211,9 +3920,7 @@ fn decompiling_once_is_remembered_by_the_project() {
         editor: None,
         notes: Arc::default(),
         feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),
-        keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
-        assets: false,
         usage: None,
         self_check: None,
         reset_progress_after_notes: false,
@@ -4240,7 +3947,7 @@ impl Conversation for AsksConsent {
         self.events = vec![
             ask("1", "build_command_run"),
             ask("2", "plugin_tool"),
-            AgentEvent::TurnDone { backend: "test".into(), input_tokens: 0, output_tokens: 0, tokens_unknown: false, cost_usd: None, cost_is_estimate: false },
+            AgentEvent::TurnDone { backend: "test".into(), input_tokens: 0, output_tokens: 0, tokens_unknown: false },
         ];
     }
     fn poll(&mut self) -> Vec<AgentEvent> {
@@ -4277,9 +3984,7 @@ fn a_build_says_why_it_refused_a_tool_that_needs_consent() {
         editor: None,
         notes: Arc::default(),
         feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),
-        keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
-        assets: false,
         usage: None,
         self_check: None,
         reset_progress_after_notes: false,
@@ -4318,14 +4023,14 @@ fn every_kind_leads_tests_its_own_build_and_keeps_its_unknowns() {
     {
         let mut ws = Workspace::create(d.path(), k, "Rebuild it", target).unwrap();
         ws.manifest.stack = stack.into();
-        let b = brief(&ws, k, false, false, None, false, None);
+        let b = brief(&ws, k, false, false, None, None);
         assert!(b.contains("you lead the investigation") && b.contains("Don't repeat a call that already answered"), "{k}: {b}");
         assert!(b.contains("core_unknown_add") && b.contains("core_unknown_edit") && b.contains("Missing evidence is never proof"), "{k}");
         assert!(b.contains("go through your checklist and core_unknowns_show"), "{k}");
         assert!(b.contains("Test it against the original with rebuild_check") && b.contains("Before you reply, go through your checklist"), "{k}");
         if k == "website" {
             assert!(b.contains("Work from these pictures and measurements.\n\nMatch it exactly"), "one clean paragraph break: {b}");
-            let deep = brief(&ws, k, true, false, None, false, None);
+            let deep = brief(&ws, k, true, false, None, None);
             assert!(deep.contains("(the rendered HTML).\n\nMatch it exactly"), "one clean paragraph break: {deep}");
         }
     }
@@ -4437,7 +4142,7 @@ fn each_thing_a_page_must_do_is_a_claim_of_its_own() {
 fn a_console_original_is_compared_by_its_runs_not_pictured() {
     let d = tempfile::tempdir().unwrap();
     let ws = Workspace::create(d.path(), "Tool", "Rebuild this tool", TargetRef::Local { path: d.path().join("tool.exe") }).unwrap();
-    let b = brief(&ws, "app", false, false, None, false, None);
+    let b = brief(&ws, "app", false, false, None, None);
     assert!(b.contains("--screenshot") && !b.contains("capture/runs/"), "a windowed app is pictured");
     let runs = ws.capture_dir().join(kinds::runs::RUNS_DIR);
     std::fs::create_dir_all(&runs).unwrap();
@@ -4446,7 +4151,7 @@ fn a_console_original_is_compared_by_its_runs_not_pictured() {
         br#"{"name": "--help", "arguments": ["--help"], "reason": "exited", "exit_code": 0, "lines": ["Usage: tool <file>"]}"#,
     )
     .unwrap();
-    let b = brief(&ws, "app", false, false, None, false, None);
+    let b = brief(&ws, "app", false, false, None, None);
     assert!(b.contains(kinds::RUNS_BRIEF) && !b.contains("Give the program a `--screenshot"), "{b}");
     assert_eq!(kinds::runs::captured(&ws).len(), 1, "the runs check applies, the picture check doesn't");
 }
@@ -4455,18 +4160,18 @@ fn a_console_original_is_compared_by_its_runs_not_pictured() {
 fn deep_mode_hands_the_builder_every_tool_and_clean_room_none_that_look_inside() {
     let d = tempfile::tempdir().unwrap();
     let web = Workspace::create(d.path(), "Site", "Clone it", TargetRef::Website { url: "https://example.com".into() }).unwrap();
-    let b = brief(&web, "website", true, false, None, false, None);
+    let b = brief(&web, "website", true, false, None, None);
     assert!(b.contains("every craft-anything tool is yours") && b.contains("capture/how-it-works.md"), "{b}");
     assert!(b.contains("web_listeners_list") && b.contains("web_coverage_measure") && b.contains("js_sources_restore"), "{b}");
     assert!(b.contains("never paste the original's code into app/") && !b.contains("enable_toolset with"), "{b}");
-    let clean = brief(&web, "website", false, false, None, false, None);
+    let clean = brief(&web, "website", false, false, None, None);
     assert!(clean.contains("what a visitor of the live site sees") && clean.contains("don't open or fetch the original site"), "{clean}");
     for deep_only in ["web_page_show", "web_listeners_list", "page.html", "breakpoints", "how-it-works"] {
         assert!(!clean.contains(deep_only), "{deep_only} in a Clean room brief: {clean}");
     }
     assert!(clean.contains("never open, read, list, fetch, run or decompile its files"), "{clean}");
     let prog = Workspace::create(d.path(), "Tool", "Rebuild it", TargetRef::Local { path: d.path().join("tool.exe") }).unwrap();
-    let b = brief(&prog, "app", true, false, None, false, None);
+    let b = brief(&prog, "app", true, false, None, None);
     assert!(
         b.contains("core_target_triage")
             && b.contains("native_function_pseudocode")
@@ -4474,7 +4179,7 @@ fn deep_mode_hands_the_builder_every_tool_and_clean_room_none_that_look_inside()
             && !b.contains("web_listeners_list"),
         "{b}"
     );
-    let clean = brief(&prog, "app", false, false, None, false, None);
+    let clean = brief(&prog, "app", false, false, None, None);
     assert!(!clean.contains("core_target_triage") && !clean.contains("native_") && clean.contains("ask the person with core_person_ask"), "{clean}");
 }
 
@@ -4496,7 +4201,7 @@ fn a_note_the_builder_took_at_a_step_joins_the_feed_and_isnt_sent_again() {
     use craft_anything_engine::questions::{self, AskedQuestion};
     let d = tempfile::tempdir().unwrap();
     let mut ws = Workspace::create(d.path(), "Site", "Clone it", TargetRef::None).unwrap();
-    let asked = AskedQuestion { deep: false, ..AskedQuestion::new("where is the score kept".into(), "In src.".into(), true, "Stand-in".into(), None, 0) };
+    let asked = AskedQuestion { deep: false, ..AskedQuestion::new("where is the score kept".into(), "In src.".into(), true, "Stand-in".into(), 0) };
     questions::add(&ws, asked.clone()).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     let mut w = Worker {
@@ -4527,9 +4232,7 @@ fn a_note_the_builder_took_at_a_step_joins_the_feed_and_isnt_sent_again() {
             },
         ])),
         feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),
-        keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
-        assets: false,
         usage: None,
         self_check: None,
         reset_progress_after_notes: false,
@@ -4583,19 +4286,19 @@ fn a_project_in_a_picked_folder_tells_the_builder_what_its_files_are() {
         std::fs::write(f.join("index.html"), "<p>hi</p>").unwrap();
         f
     };
-    let usual = project::new_project(&settings, "-", "A notes app", project::Place::In(d.path()), None, false, None).unwrap();
-    assert!(!brief(&usual, "app", false, false, None, false, None).contains("folder of their own"), "a usual project says nothing about it");
+    let usual = project::new_project(&settings, "-", "A notes app", project::Place::In(d.path()), None, None).unwrap();
+    assert!(!brief(&usual, "app", false, false, None, None).contains("folder of their own"), "a usual project says nothing about it");
 
     let mine = folder("mine");
-    let refused = project::new_project(&settings, "-", "Add a contact form", project::Place::At(&mine, None), None, false, None);
+    let refused = project::new_project(&settings, "-", "Add a contact form", project::Place::At(&mine, None), None, None);
     assert!(refused.is_err(), "a folder with files needs to know what they are");
-    let ws = project::new_project(&settings, "-", "Add a contact form", project::Place::At(&mine, Some(ExistingFiles::Edit)), None, false, None).unwrap();
-    let b = brief(&ws, "website", false, false, None, false, None);
+    let ws = project::new_project(&settings, "-", "Add a contact form", project::Place::At(&mine, Some(ExistingFiles::Edit)), None, None).unwrap();
+    let b = brief(&ws, "website", false, false, None, None);
     assert!(b.contains("already has their files (index.html)") && b.contains("use the workspace folder itself (./)") && b.contains("craft.json"), "{b}");
 
     let start = folder("start");
-    let ws = project::new_project(&settings, "-", "A site like this", project::Place::At(&start, Some(ExistingFiles::StartFrom)), None, false, None).unwrap();
-    let b = brief(&ws, "website", false, false, None, false, None);
+    let ws = project::new_project(&settings, "-", "A site like this", project::Place::At(&start, Some(ExistingFiles::StartFrom)), None, None).unwrap();
+    let b = brief(&ws, "website", false, false, None, None);
     assert!(b.contains("which already had these files: index.html") && b.contains("bring into app/"), "{b}");
     assert!(!b.contains("use the workspace folder itself"));
 }
@@ -4604,7 +4307,7 @@ fn a_project_in_a_picked_folder_tells_the_builder_what_its_files_are() {
 fn a_project_started_in_a_picked_folder_stays_in_the_list() {
     let mut session = craft_anything_engine::testing::session();
     let d = tempfile::tempdir().unwrap();
-    let ws = project::new_project(&session.settings, "-", "A notes app", project::Place::At(&d.path().join("mine"), None), None, false, None).unwrap();
+    let ws = project::new_project(&session.settings, "-", "A notes app", project::Place::At(&d.path().join("mine"), None), None, None).unwrap();
     session.remember_project(&ws.root).unwrap();
     assert_eq!(session.settings.project_folders, std::slice::from_ref(&ws.root));
     let saved = craft_anything_engine::Settings::load_from(&session.config_dir().join("config.toml"));
@@ -4618,36 +4321,29 @@ fn starting_a_project_at_existing_project_folder_attaches_to_it() {
     let session = craft_anything_engine::testing::session();
     let d = tempfile::tempdir().unwrap();
     let folder = d.path().join("mine");
-    let ws = project::new_project(&session.settings, "-", "Initial app", project::Place::At(&folder, None), None, false, None).unwrap();
+    let ws = project::new_project(&session.settings, "-", "Initial app", project::Place::At(&folder, None), None, None).unwrap();
     assert_eq!(ws.root, folder);
     // Starting again at the same folder attaches to the existing project rather than failing or duplicating
-    let reattached = project::new_project(&session.settings, "-", "Follow up", project::Place::At(&folder, None), None, false, None).unwrap();
+    let reattached = project::new_project(&session.settings, "-", "Follow up", project::Place::At(&folder, None), None, None).unwrap();
     assert_eq!(reattached.root, folder);
     assert_eq!(reattached.manifest.name, ws.manifest.name);
 }
 
 /// #987 made a folder that already holds a project attach to it. Attaching must not treat the
-/// project as new: its saved builder, asset budget, generate_assets and stack stay, and the typed
-/// request becomes a follow-up instead of being dropped.
+/// project as new: its saved builder and stack stay, and the typed request becomes a follow-up
+/// instead of being dropped.
 #[test]
 fn reattaching_keeps_the_projects_saved_settings() {
     let session = craft_anything_engine::testing::session();
     let d = tempfile::tempdir().unwrap();
     let folder = d.path().join("mine");
-    let mut ws = project::new_project(&session.settings, "-", "Initial app", project::Place::At(&folder, None), None, false, Some("Claude")).unwrap();
-    ws.set_person(|m| {
-        m.asset_budget_usd = 42.0;
-        m.generate_assets = true;
-        m.builder = Some("Claude".into());
-    })
-    .unwrap();
+    let mut ws = project::new_project(&session.settings, "-", "Initial app", project::Place::At(&folder, None), None, Some("OpenCode")).unwrap();
+    ws.set_person(|m| m.builder = Some("Stand-in".into())).unwrap();
     ws.manifest.stack = "Godot".into();
     ws.save().unwrap();
 
-    let reattached = project::new_project(&session.settings, "-", "Add a jump", project::Place::At(&folder, None), Some("unity"), false, None).unwrap();
-    assert_eq!(reattached.manifest.builder.as_deref(), Some("Claude"), "the saved builder is kept");
-    assert_eq!(reattached.manifest.asset_budget_usd, 42.0, "the saved asset budget is kept");
-    assert!(reattached.manifest.generate_assets, "the saved asset setting is kept");
+    let reattached = project::new_project(&session.settings, "-", "Add a jump", project::Place::At(&folder, None), Some("unity"), None).unwrap();
+    assert_eq!(reattached.manifest.builder.as_deref(), Some("Stand-in"), "the saved builder is kept");
     assert_eq!(reattached.manifest.stack, "Godot", "the saved stack is kept");
     assert_eq!(reattached.manifest.request, "Initial app", "the project's original request stays");
     assert!(project::has_project(&folder), "the folder is now a project");
@@ -4659,18 +4355,16 @@ fn reattaching_keeps_the_projects_saved_settings() {
     assert_eq!(project::attached_request(false, "A new app"), None, "a new project's request stays its own");
 }
 
-/// A folder that doesn't hold a project yet is created with the stack, builder, asset budget and
-/// generate_assets it was started with; only an attached folder keeps what it had.
+/// A folder that doesn't hold a project yet is created with the stack and builder it was started
+/// with; only an attached folder keeps what it had.
 #[test]
 fn a_new_project_gets_the_settings_it_started_with() {
     let session = craft_anything_engine::testing::session();
     let d = tempfile::tempdir().unwrap();
     let folder = d.path().join("new");
-    let ws = project::new_project(&session.settings, "-", "A game", project::Place::At(&folder, None), Some("godot"), true, Some("Claude")).unwrap();
+    let ws = project::new_project(&session.settings, "-", "A game", project::Place::At(&folder, None), Some("godot"), Some("OpenCode")).unwrap();
     assert_eq!(ws.manifest.stack, "Godot", "the picked stack is written");
-    assert_eq!(ws.manifest.builder.as_deref(), Some("Claude"), "the picked builder is written");
-    assert!(ws.manifest.generate_assets, "the asset choice is written");
-    assert_eq!(ws.manifest.asset_budget_usd, session.settings.assets.budget(), "the budget comes from settings");
+    assert_eq!(ws.manifest.builder.as_deref(), Some("OpenCode"), "the picked builder is written");
     assert_eq!(ws.manifest.request, "A game");
 }
 
@@ -4767,21 +4461,18 @@ fn a_persons_own_project_is_asked_for_nothing_it_would_add_for_our_sake() {
     use craft_anything_engine::workspace::ExistingFiles::{Edit, StartFrom};
     let (_d, mut own) = own_folder("main.py", Edit);
     for k in ["app", "game"] {
-        let b = brief(&own, k, false, false, None, false, None);
+        let b = brief(&own, k, false, false, None, None);
         assert!(!b.contains("--screenshot") && !b.contains("--self-test") && !b.contains("MECHANICS.md"), "{k}: {b}");
         assert!(b.contains("its own build and tests") && !b.contains(kind(k).goal()), "{k}: {b}");
     }
     let (_d, site) = own_folder("index.html", Edit);
-    let b = brief(&site, "website", false, false, None, false, None);
+    let b = brief(&site, "website", false, false, None, None);
     assert!(!b.contains(kinds::website::HOW_TO_RUN), "their own site keeps its own README: {b}");
     own.manifest.stack = "Unity".into();
-    let b = brief(&own, "game", false, false, Some(Path::new("/x/Unity")), false, None);
+    let b = brief(&own, "game", false, false, Some(Path::new("/x/Unity")), None);
     assert!(!b.contains("CraftBuild") && b.contains("keep to what the project already uses") && b.contains("/x/Unity"), "{b}");
-    own.manifest.generate_assets = true;
-    let b = brief(&own, "game", false, false, None, true, None);
-    assert!(b.contains("Assets/Generated/") && !b.contains("--screenshot"), "what the person turned on still reaches it: {b}");
     let (_d, beside) = own_folder("main.py", StartFrom);
-    let b = brief(&beside, "app", false, false, None, false, None);
+    let b = brief(&beside, "app", false, false, None, None);
     assert!(b.contains("--screenshot") && !b.contains("its own build and tests"), "a new app beside the files proves itself: {b}");
 }
 
@@ -4793,21 +4484,21 @@ fn a_website_brief_offers_a_stand_in_backend_only_when_the_capture_has_a_recordi
     let ws = Workspace::create(d.path(), "Site", "Rebuild this", TargetRef::Website { url: "https://example.com".into() }).unwrap();
     let capture = ws.root.join("capture");
     std::fs::create_dir_all(&capture).unwrap();
-    let without = brief(&ws, "website", true, false, None, false, None);
+    let without = brief(&ws, "website", true, false, None, None);
     assert!(!without.contains("web_standin_build"), "no recording, no stand-in: {without}");
     // The recording the study writes, written by the same function it calls.
     let requests = [json!({"method": "GET", "url": "https://api.example.test/v1/items/42", "status": 200, "mime_type": "application/json",
         "response_body": {"state": "captured", "bytes": 11, "text": "{\"title\":1}"}})];
     craft_anything_engine::tools::browser_tools::write_recording(&requests, &capture.join(crate::rebuild::study::RECORDING)).unwrap();
-    let with = brief(&ws, "website", true, false, None, false, None);
+    let with = brief(&ws, "website", true, false, None, None);
     assert!(with.contains("web_standin_build") && with.contains("web_standin_start"), "{with}");
     // Clean room reads nothing inside the original, so its brief never offers it.
-    let clean = brief(&ws, "website", false, false, None, false, None);
+    let clean = brief(&ws, "website", false, false, None, None);
     assert!(!clean.contains("web_standin"), "{clean}");
     // A recording elsewhere in the project isn't one the capture kept.
     std::fs::remove_file(capture.join(crate::rebuild::study::RECORDING)).unwrap();
     std::fs::write(ws.root.join("other.har"), "{}").unwrap();
-    assert!(!brief(&ws, "website", true, false, None, false, None).contains("web_standin_build"));
+    assert!(!brief(&ws, "website", true, false, None, None).contains("web_standin_build"));
 }
 
 /// #1838: the recording step the study runs reads as the tool's own params, `kind` and all, so it
@@ -4842,18 +4533,18 @@ fn a_project_is_built_by_the_ai_it_was_started_with_while_that_one_is_on() {
     use crate::{AiConfig, BackendConfig, BackendEntry, BackendKind};
     let d = tempfile::tempdir().unwrap();
     let mut ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
-    ws.manifest.builder = Some("Codex".into());
+    ws.manifest.builder = Some("Build Agent".into());
     let mut cfg = AiConfig::default();
-    for (name, enabled) in [("Claude Code", true), ("Codex", true)] {
-        let c = BackendConfig { name: name.into(), kind: BackendKind::AgentCli, model: String::new(), base_url: None, ssh_host: None, enabled };
+    for (name, enabled) in [("OpenCode", true), ("Build Agent", true)] {
+        let c = BackendConfig { name: name.into(), kind: BackendKind::AgentCli, model: String::new(), base_url: None, enabled };
         cfg.upsert(BackendEntry { config: c, options: Default::default() });
     }
-    assert_eq!(super::project_builder(&cfg, &ws), Some("Codex"));
-    assert_eq!(builder_backend(&cfg, super::project_builder(&cfg, &ws)).unwrap().config.name, "Codex");
+    assert_eq!(super::project_builder(&cfg, &ws), Some("Build Agent"));
+    assert_eq!(builder_backend(&cfg, super::project_builder(&cfg, &ws)).unwrap().config.name, "Build Agent");
     // Turned off (or removed): the default builds it instead of failing.
-    cfg.backends.iter_mut().for_each(|b| b.config.enabled = b.config.name != "Codex");
+    cfg.backends.iter_mut().for_each(|b| b.config.enabled = b.config.name != "Build Agent");
     assert_eq!(super::project_builder(&cfg, &ws), None);
-    assert_eq!(builder_backend(&cfg, super::project_builder(&cfg, &ws)).unwrap().config.name, "Claude Code");
+    assert_eq!(builder_backend(&cfg, super::project_builder(&cfg, &ws)).unwrap().config.name, "OpenCode");
 }
 
 /// The headless surfaces (CLI, MCP, a question) use the same replacement report as the app.
@@ -4862,55 +4553,24 @@ fn a_saved_builder_that_is_off_or_gone_is_named_for_headless_starts() {
     use crate::{AiConfig, BackendConfig, BackendEntry, BackendKind};
     let d = tempfile::tempdir().unwrap();
     let mut ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
-    ws.manifest.builder = Some("Codex".into());
+    ws.manifest.builder = Some("Build Agent".into());
     let mut cfg = AiConfig::default();
-    for (name, enabled) in [("Claude Code", true), ("Codex", true)] {
-        let c = BackendConfig { name: name.into(), kind: BackendKind::AgentCli, model: String::new(), base_url: None, ssh_host: None, enabled };
+    for (name, enabled) in [("OpenCode", true), ("Build Agent", true)] {
+        let c = BackendConfig { name: name.into(), kind: BackendKind::AgentCli, model: String::new(), base_url: None, enabled };
         cfg.upsert(BackendEntry { config: c, options: Default::default() });
     }
     assert_eq!(super::builder_replacement(&cfg, &ws, None), None, "an enabled saved builder is not a replacement");
-    assert_eq!(super::builder_replacement(&cfg, &ws, Some("Codex")), None, "an explicit name is never a replacement");
+    assert_eq!(super::builder_replacement(&cfg, &ws, Some("Build Agent")), None, "an explicit name is never a replacement");
 
-    cfg.backends.iter_mut().for_each(|b| b.config.enabled = b.config.name != "Codex");
+    cfg.backends.iter_mut().for_each(|b| b.config.enabled = b.config.name != "Build Agent");
     let r = super::builder_replacement(&cfg, &ws, None).expect("a turned-off saved builder is replaced");
-    assert_eq!((r.saved.as_str(), r.used.as_str()), ("Codex", "Claude Code"));
+    assert_eq!((r.saved.as_str(), r.used.as_str()), ("Build Agent", "OpenCode"));
     let notice = super::replaced_builder_notice(&r.saved, &r.used);
-    assert!(notice.contains("Codex") && notice.contains("Claude Code") && notice.contains("instead"), "{notice}");
+    assert!(notice.contains("Build Agent") && notice.contains("OpenCode") && notice.contains("instead"), "{notice}");
 
     ws.manifest.builder = Some("Gone".into());
     let r = super::builder_replacement(&cfg, &ws, None).expect("a removed saved builder is replaced");
-    assert_eq!((r.saved.as_str(), r.used.as_str()), ("Gone", "Claude Code"));
-}
-
-/// A question answered by the default AI still says which saved builder it replaced.
-#[cfg(unix)]
-#[test]
-fn a_question_names_a_replaced_saved_builder() {
-    use std::os::unix::fs::PermissionsExt;
-    let d = tempfile::tempdir().unwrap();
-    let script = d.path().join("claude");
-    std::fs::write(
-        &script,
-        "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"In app/src.\"}]}}'\nprintf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"num_turns\":1}'\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let engine = std::sync::Arc::new(Engine::new(craft_anything_engine::testing::session()));
-    let hub = crate::AiHub::with_stores(engine, d.path().join("config.toml"), crate::KeyStore::file_only(d.path().join("keys.toml")));
-    let mut settings = craft_anything_engine::testing::session().settings;
-    settings.ai = toml::from_str(&format!(
-        "[[backends]]\nname = \"Off\"\nkind = \"anthropic\"\nmodel = \"claude-test\"\nenabled = false\n\n[[backends]]\nname = \"Claude\"\nkind = \"agent_cli\"\nmodel = \"claude-code\"\ncommand = \"{}\"\nenabled = true\n",
-        script.display()
-    ))
-    .unwrap();
-    let mut ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
-    ws.set_person(|m| m.builder = Some("Off".into())).unwrap();
-    let answered = super::question::ask(&hub, &settings, None, &ws, "where is it?", &CancelToken::default()).unwrap();
-    assert_eq!(answered.backend, "Claude");
-    let notice = answered.builder_notice.as_deref().unwrap_or_default();
-    assert_eq!(notice, "The AI chosen for this project (Off) is turned off or no longer set up. Claude builds instead.");
-    let response = serde_json::to_value(&answered).unwrap();
-    assert_eq!(response["builder_replacement"], serde_json::json!({"saved": "Off", "used": "Claude"}));
+    assert_eq!((r.saved.as_str(), r.used.as_str()), ("Gone", "OpenCode"));
 }
 
 /// A name given on purpose is never ignored: a backend that is off is refused in words that say
@@ -4919,89 +4579,20 @@ fn a_question_names_a_replaced_saved_builder() {
 fn a_named_backend_that_is_off_or_unknown_is_refused() {
     use crate::{AiConfig, BackendConfig, BackendEntry, BackendKind};
     let mut cfg = AiConfig::default();
-    for (name, enabled) in [("Claude Code", true), ("Codex", false)] {
-        let c = BackendConfig { name: name.into(), kind: BackendKind::AgentCli, model: String::new(), base_url: None, ssh_host: None, enabled };
+    for (name, enabled) in [("OpenCode", true), ("Build Agent", false)] {
+        let c = BackendConfig { name: name.into(), kind: BackendKind::AgentCli, model: String::new(), base_url: None, enabled };
         cfg.upsert(BackendEntry { config: c, options: Default::default() });
     }
-    assert_eq!(builder_backend(&cfg, Some("Claude Code")).unwrap().config.name, "Claude Code");
+    assert_eq!(builder_backend(&cfg, Some("OpenCode")).unwrap().config.name, "OpenCode");
 
-    let off = builder_backend(&cfg, Some("Codex")).unwrap_err();
+    let off = builder_backend(&cfg, Some("Build Agent")).unwrap_err();
     assert_eq!(off.code, ErrorCode::BadSettings);
-    assert!(off.message.contains("Codex") && off.message.contains("turned off"), "{off:?}");
+    assert!(off.message.contains("Build Agent") && off.message.contains("turned off"), "{off:?}");
     assert!(off.remediation.as_deref().is_some_and(|r| r.contains("Turn it on")), "{off:?}");
 
     let unknown = builder_backend(&cfg, Some("No Such AI")).unwrap_err();
     assert!(unknown.message.contains("No AI backend named"), "{unknown:?}");
     assert!(unknown.remediation.as_deref().is_some_and(|r| r.contains("ai list")), "{unknown:?}");
-}
-
-/// #446: a project copied from another computer keeps the id of a Claude Code session that lives
-/// only there. The builder (a stand-in that answers like Claude Code 2.1) can't resume it, so the
-/// turn starts a new session from the brief and what's in app/, and keeps the new id.
-#[cfg(unix)]
-#[test]
-fn a_session_left_on_another_computer_starts_a_new_one_from_the_project() {
-    use std::os::unix::fs::PermissionsExt;
-    let d = tempfile::tempdir().unwrap();
-    let mut ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
-    ws.manifest.agent_session = Some("39b5b312-5678-1234-961c-32112666ffab".into());
-    ws.manifest.last_reply = "Built a notes app with a sidebar.".into();
-    ws.save().unwrap();
-    let bin = tempfile::tempdir().unwrap();
-    let program = bin.path().join("claude");
-    let missing = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,"session_id":"39b5b312-5678-1234-961c-32112666ffab","errors":["No conversation found with session ID: 39b5b312-5678-1234-961c-32112666ffab"]}"#;
-    let fresh = r#"{"type":"system","subtype":"init","session_id":"new-1"}
-{"type":"assistant","message":{"content":[{"type":"text","text":"Carried on: %s"}]}}
-{"type":"result","subtype":"success","is_error":false,"num_turns":1,"session_id":"new-1"}
-"#;
-    // Like Claude Code: `--resume` of a session it doesn't have fails at once; otherwise it starts
-    // one. It keeps what it was sent, so the test can read the new session's first message.
-    let script = format!(
-        "#!/bin/sh\ncase \" $* \" in *\" --resume \"*) cat >/dev/null; echo '{missing}'; echo 'No conversation found' >&2; exit 1;; esac\ncat > \"$0.last\"\nprintf '{fresh}' yes\n"
-    );
-    std::fs::write(&program, script).unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let config =
-        crate::BackendConfig { name: "Claude".into(), kind: BackendKind::AgentCli, model: "claude-code".into(), base_url: None, ssh_host: None, enabled: true };
-    let options = crate::config::BackendOptions { command: Some(program.display().to_string()), ..Default::default() };
-    let spec = crate::cli_agents::CliSpec { resume: ws.manifest.agent_session.clone(), ..crate::cli_agents::CliSpec::new(config, options, false, None) };
-    let mut agent = crate::cli_agents::CliConversation::new(spec);
-    let (tx, rx) = std::sync::mpsc::channel();
-    let mut w = Worker {
-        wake: Default::default(),
-        engine: Arc::new(Engine::new(craft_anything_engine::testing::session())),
-        tx,
-        stop: CancelToken::default(),
-        preview: Arc::default(),
-        seen: HashSet::new(),
-        inbox: Inbox::new(ws.inbox_dir()),
-        editor: None,
-        notes: Arc::default(),
-        feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),
-        keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
-        kept_checks: Mutex::default(),
-        assets: false,
-        usage: None,
-        self_check: None,
-        reset_progress_after_notes: false,
-        taken_in_turn: Vec::new(),
-    };
-    let first = resumed_elsewhere("THE BRIEF", &ws.manifest.last_reply, None);
-    let reply = w.turn(&mut ws, &mut agent, "The person asks: make it blue", true, Some(first)).unwrap();
-    assert_eq!(reply.trim(), "Carried on: yes");
-    let sent = std::fs::read_to_string(bin.path().join("claude.last")).unwrap();
-    assert!(
-        sent.starts_with("THE BRIEF") && sent.contains("already under way") && sent.contains("app/") && sent.contains("notes app with a sidebar"),
-        "{sent}"
-    );
-    assert_eq!(ws.manifest.agent_session.as_deref(), Some("new-1"), "the new session is the one kept");
-    assert_eq!(Workspace::open(&ws.root).unwrap().manifest.agent_session.as_deref(), Some("new-1"));
-    let events: Vec<RunEvent> = rx.try_iter().collect();
-    assert!(!events.iter().any(|e| matches!(e, RunEvent::Agent(AgentEvent::Error { .. }))), "nothing failed, as far as the person can see: {events:?}");
-    assert!(
-        events.iter().any(|e| matches!(e, RunEvent::Step { text, .. } if text.contains("isn't on this computer"))),
-        "but they're told why it starts afresh"
-    );
 }
 
 /// Without anything to start a new session from, the run stops and says why, and the id it
@@ -5014,14 +4605,13 @@ fn a_missing_session_with_nothing_to_start_from_is_said_plainly() {
     let mut ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
     ws.manifest.agent_session = Some("gone".into());
     let bin = tempfile::tempdir().unwrap();
-    let program = bin.path().join("claude");
-    let missing = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,"session_id":"gone","errors":["No conversation found with session ID: gone"]}"#;
-    std::fs::write(&program, format!("#!/bin/sh\ncat >/dev/null\necho '{missing}'\nexit 1\n")).unwrap();
+    let program = bin.path().join("lost-session");
+    std::fs::write(&program, "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"say\":\"gone\"}'\nexit 1\n").unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let config =
-        crate::BackendConfig { name: "Claude".into(), kind: BackendKind::AgentCli, model: "claude-code".into(), base_url: None, ssh_host: None, enabled: true };
+    let config = crate::BackendConfig { name: "Build Agent".into(), kind: BackendKind::AgentCli, model: "lost-session".into(), base_url: None, enabled: true };
     let options = crate::config::BackendOptions { command: Some(program.display().to_string()), ..Default::default() };
-    let spec = crate::cli_agents::CliSpec { resume: Some("gone".into()), ..crate::cli_agents::CliSpec::new(config, options, false, None) };
+    let mut spec = crate::cli_agents::CliSpec { resume: Some("gone".into()), ..crate::cli_agents::CliSpec::new(config, options, false, None) };
+    spec.adapters.register(std::sync::Arc::new(LostSessionAgent));
     let mut agent = crate::cli_agents::CliConversation::new(spec);
     let (tx, _rx) = std::sync::mpsc::channel();
     let mut w = Worker {
@@ -5035,9 +4625,7 @@ fn a_missing_session_with_nothing_to_start_from_is_said_plainly() {
         editor: None,
         notes: Arc::default(),
         feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),
-        keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
-        assets: false,
         usage: None,
         self_check: None,
         reset_progress_after_notes: false,
@@ -5050,109 +4638,36 @@ fn a_missing_session_with_nothing_to_start_from_is_said_plainly() {
     assert!(ws.manifest.agent_session.is_none());
 }
 
-/// #451: after each turn the project keeps a copy of the builder's session, and a new session on
-/// another computer is handed the conversation it kept.
-#[test]
-fn the_builders_conversation_travels_with_the_project() {
-    struct KeepsSessions(PathBuf);
-    impl crate::cli_agents::AgentAdapter for KeepsSessions {
-        fn ids(&self) -> &'static [&'static str] {
-            &["keeps"]
-        }
-        fn args(&self, _cx: &crate::cli_agents::ArgsCx) -> Vec<String> {
-            Vec::new()
-        }
-        /// Sessions sit flat in the stand-in store, named by id.
-        fn session_file(&self, id: &str) -> Option<PathBuf> {
-            Some(self.0.join(format!("{id}.jsonl"))).filter(|p| p.is_file())
-        }
-        /// Read back as Claude Code's are.
-        fn handoff(&self, saved: &str, max: usize) -> Option<String> {
-            crate::cli_agents::adapters::claude_handoff(saved, max)
-        }
-        /// Put back into the stand-in store, never over one that's there.
-        fn restore_session(&self, id: &str, saved: &[u8], _cwd: &Path) -> Result<bool, ToolError> {
-            let path = self.0.join(format!("{id}.jsonl"));
-            if path.is_file() {
-                return Ok(false);
-            }
-            std::fs::write(path, saved).map(|_| true).map_err(|e| ToolError::invalid(e.to_string()))
-        }
+/// A stand-in agent that says the session it was handed isn't there, as an agent does when it
+/// lives on another computer or under another folder.
+struct LostSessionAgent;
+
+impl crate::cli_agents::adapters::AgentAdapter for LostSessionAgent {
+    fn ids(&self) -> &'static [&'static str] {
+        &["lost-session"]
     }
-    let d = tempfile::tempdir().unwrap();
-    let mut ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
-    let store = tempfile::tempdir().unwrap();
-    let session = [
-        serde_json::json!({"type":"user","message":{"content":"Make a notes app."}}),
-        serde_json::json!({"type":"assistant","message":{"content":[{"type":"text","text":"Built it with a sidebar."}]}}),
-    ]
-    .iter()
-    .map(|v| v.to_string())
-    .collect::<Vec<_>>()
-    .join("\n");
-    std::fs::write(store.path().join("s-1.jsonl"), &session).unwrap();
-    let (tx, rx) = std::sync::mpsc::channel();
-    let w = Worker {
-        wake: Default::default(),
-        engine: Arc::new(Engine::new(craft_anything_engine::testing::session())),
-        tx,
-        stop: CancelToken::default(),
-        preview: Arc::default(),
-        seen: HashSet::new(),
-        inbox: Inbox::new(ws.inbox_dir()),
-        editor: None,
-        notes: Arc::default(),
-        feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),
-        keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
-        kept_checks: Mutex::default(),
-        assets: false,
-        usage: None,
-        self_check: None,
-        reset_progress_after_notes: false,
-        taken_in_turn: Vec::new(),
-    };
-    let adapter = KeepsSessions(store.path().to_path_buf());
-    // No session yet, or one this computer doesn't have: nothing to keep, nothing said.
-    w.keep_session(&ws, &adapter);
-    ws.manifest.agent_session = Some("gone".into());
-    w.keep_session(&ws, &adapter);
-    assert!(!ws.agent_session_path().exists() && rx.try_iter().next().is_none());
-    ws.manifest.agent_session = Some("s-1".into());
-    w.keep_session(&ws, &adapter);
-    assert_eq!(std::fs::read_to_string(ws.agent_session_path()).unwrap(), session);
-
-    // On the other computer: the session is put back from the project, and the person is told.
-    std::fs::remove_file(store.path().join("s-1.jsonl")).unwrap();
-    w.restore_session(&ws, &adapter);
-    assert_eq!(std::fs::read_to_string(store.path().join("s-1.jsonl")).unwrap(), session);
-    let said: Vec<String> = rx.try_iter().filter_map(|e| if let RunEvent::Agent(AgentEvent::Status { text }) = e { Some(text) } else { None }).collect();
-    assert!(said.iter().any(|t| t.contains("Brought the builder's earlier conversation over")), "{said:?}");
-    w.restore_session(&ws, &adapter);
-    assert!(rx.try_iter().next().is_none(), "nothing to say when it's already there");
-
-    // Where it can't be, the new session's first message carries the kept conversation.
-    let handoff = crate::cli_agents::AgentAdapter::handoff(&adapter, &kept_session(&ws).unwrap(), HANDOFF_CHARS);
-    let first = resumed_elsewhere("THE BRIEF", "Last summary.", handoff.as_deref());
-    assert!(first.starts_with("THE BRIEF") && first.contains("isn't on this computer"), "{first}");
-    assert!(first.contains("Craft Anything asked you: Make a notes app.") && first.contains("You answered: Built it with a sidebar."), "{first}");
-    // Without a kept conversation, the last summary stands in for it.
-    let bare = resumed_elsewhere("THE BRIEF", "Last summary.", None);
-    assert!(bare.contains("Last summary.") && !bare.contains("as the project kept it"), "{bare}");
-
-    // A copy that can't be written is said, and the build goes on.
-    std::fs::remove_file(ws.agent_session_path()).unwrap();
-    std::fs::create_dir_all(ws.agent_session_path()).unwrap();
-    w.keep_session(&ws, &adapter);
-    let said: Vec<String> = rx.try_iter().filter_map(|e| if let RunEvent::Agent(AgentEvent::Status { text }) = e { Some(text) } else { None }).collect();
-    assert!(said.iter().any(|t| t.contains("Couldn't keep a copy")), "{said:?}");
+    fn resumes(&self) -> bool {
+        true
+    }
+    fn args(&self, cx: &crate::cli_agents::adapters::ArgsCx) -> Vec<String> {
+        vec![cx.prompt.to_string()]
+    }
+    fn parse(&self, p: &mut crate::cli_agents::StreamParser, _v: &serde_json::Value) -> Vec<crate::AgentEvent> {
+        p.session_missing = true;
+        vec![crate::AgentEvent::Error {
+            message: "The saved session isn't on this computer.".into(),
+            remediation: Some("It was started on another computer.".into()),
+            log: None,
+        }]
+    }
 }
 
 /// A coding agent that was signed in once and no longer is says so, rather than "isn't signed in",
 /// which reads as if the person never did.
 #[test]
 fn a_sign_in_that_stopped_working_is_called_that() {
-    assert_eq!(not_signed_in("claude-code", false), "Claude Code isn't signed in on this computer.");
-    assert_eq!(not_signed_in("claude-code", true), "Claude Code's sign-in on this computer has expired or was signed out.");
+    assert_eq!(not_signed_in("opencode", false), "OpenCode isn't signed in on this computer.");
+    assert_eq!(not_signed_in("opencode", true), "OpenCode's sign-in on this computer has expired or was signed out.");
 }
 
 /// A Deep-mode worker for a project in `d`, whose program another process is already analysing
@@ -5182,9 +4697,7 @@ fn waiting_for_another_analysis(d: &Path, limit_secs: u64) -> (Worker, std::sync
         editor: None,
         notes: Arc::default(),
         feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),
-        keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
-        assets: false,
         usage: None,
         self_check: None,
         reset_progress_after_notes: false,
@@ -5255,11 +4768,6 @@ fn a_later_run_opens_the_projects_program_again_for_the_builder() {
     assert_eq!(study::program_to_reopen(&target, app.as_ref(), false), None, "Clean room never opens the original");
     assert_eq!(study::program_to_reopen(&TargetRef::Local { path: d.path().join("gone.bin") }, app.as_ref(), true), None, "nothing to open");
     assert_eq!(study::program_to_reopen(&TargetRef::None, app.as_ref(), true), None);
-    // Only a coding agent over SSH has its tools on the other computer; an API builder over SSH
-    // (a tunnelled model) calls them here, so its program is reopened like a local one.
-    assert!(study::tools_run_remotely(true, false), "coding agent over SSH");
-    assert!(!study::tools_run_remotely(true, true), "API builder through an SSH tunnel");
-    assert!(!study::tools_run_remotely(false, false) && !study::tools_run_remotely(false, true));
 
     for deep in [true, false] {
         let mut ws = Workspace::create(d.path(), &format!("Copy {deep}"), "Copy this app", target.clone()).unwrap();
@@ -5277,21 +4785,17 @@ fn a_later_run_opens_the_projects_program_again_for_the_builder() {
             editor: None,
             notes: Arc::default(),
             feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),
-            keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
             kept_checks: Mutex::default(),
-            assets: false,
             usage: None,
             self_check: None,
             reset_progress_after_notes: false,
             taken_in_turn: Vec::new(),
         };
-        w.reopen_target(&mut ws, app.as_ref(), true, deep).unwrap();
-        assert!(w.engine.session().shared_targets().is_empty(), "a builder over SSH isn't handed this computer's targets");
-        w.reopen_target(&mut ws, app.as_ref(), false, deep).unwrap();
+        w.reopen_target(&mut ws, app.as_ref(), deep).unwrap();
         let opened: Vec<PathBuf> = w.engine.session().shared_targets().into_iter().map(|t| t.path).collect();
         if deep {
             assert_eq!(opened, std::slice::from_ref(&program), "the builder's tool server is handed the program");
-            w.reopen_target(&mut ws, app.as_ref(), false, deep).unwrap();
+            w.reopen_target(&mut ws, app.as_ref(), deep).unwrap();
             assert_eq!(w.engine.session().shared_targets().len(), 1, "an open program isn't opened twice");
         } else {
             assert!(opened.is_empty(), "Clean room opens nothing");
@@ -5307,24 +4811,24 @@ fn the_brief_says_signed_in_only_when_the_capture_was() {
     let ws = Workspace::create(d.path(), "Mail", "Clone it", TargetRef::Website { url: "https://mail.example.com/".into() }).unwrap();
     std::fs::create_dir_all(ws.capture_dir()).unwrap();
     for deep in [false, true] {
-        assert!(!brief(&ws, "website", deep, false, None, false, None).contains(super::brief::SIGNED_IN_NOTE), "nothing captured yet");
+        assert!(!brief(&ws, "website", deep, false, None, None).contains(super::brief::SIGNED_IN_NOTE), "nothing captured yet");
     }
     let capture = ws.capture_dir().join("capture.json");
     std::fs::write(&capture, br#"{"signed_in": false}"#).unwrap();
     for deep in [false, true] {
-        assert!(!brief(&ws, "website", deep, false, None, false, None).contains(super::brief::SIGNED_IN_NOTE));
+        assert!(!brief(&ws, "website", deep, false, None, None).contains(super::brief::SIGNED_IN_NOTE));
     }
     std::fs::write(&capture, br#"{"signed_in": true, "signed_in_site": "mail.example.com"}"#).unwrap();
     for deep in [false, true] {
-        assert!(brief(&ws, "website", deep, false, None, false, None).contains(super::brief::SIGNED_IN_NOTE), "deep: {deep}");
+        assert!(brief(&ws, "website", deep, false, None, None).contains(super::brief::SIGNED_IN_NOTE), "deep: {deep}");
     }
     // A saved sign-in the site had ended: the page still asks for a password.
     std::fs::write(&capture, br#"{"signed_in": true, "sign_in_page": true}"#).unwrap();
     for deep in [false, true] {
-        assert!(!brief(&ws, "website", deep, false, None, false, None).contains(super::brief::SIGNED_IN_NOTE), "deep: {deep}");
+        assert!(!brief(&ws, "website", deep, false, None, None).contains(super::brief::SIGNED_IN_NOTE), "deep: {deep}");
     }
     std::fs::write(&capture, b"garbage").unwrap();
-    assert!(!brief(&ws, "website", false, false, None, false, None).contains(super::brief::SIGNED_IN_NOTE));
+    assert!(!brief(&ws, "website", false, false, None, None).contains(super::brief::SIGNED_IN_NOTE));
 }
 
 #[test]

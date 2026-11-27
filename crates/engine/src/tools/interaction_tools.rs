@@ -859,14 +859,6 @@ pub(crate) enum Verdict {
     NoAnswer,
 }
 
-/// Show an approval card and wait for the answer. "Always for this project" is remembered in the
-/// workspace as `kind`, so the same kind of action isn't asked about again.
-pub(crate) fn ask_approval(ctx: &mut Ctx<'_>, inbox: &Inbox, ws: Option<&mut Workspace>, title: &str, detail: &str, kind: &str) -> Result<Verdict, ToolError> {
-    ctx.report(None, "Waiting for your OK…");
-    let cancel = ctx.cancel.clone();
-    wait_for_approval(inbox, ws, title, detail, Remember::Action(kind.to_string()), &|| cancel.is_cancelled())
-}
-
 /// What "always for this project" on a card keeps.
 #[derive(Debug, PartialEq)]
 enum Remember {

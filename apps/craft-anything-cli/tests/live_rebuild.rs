@@ -1,6 +1,6 @@
-//! Live end-to-end rebuild with a real coding agent. Opt-in: it needs network access, a
-//! signed-in Claude Code (`claude auth login`) and spends the person's usage, so it only runs
-//! with `CRAFT_E2E=1`:
+//! Live end-to-end rebuild with a real coding agent. Opt-in: it needs network access (to fetch
+//! the site), a signed-in OpenCode (`opencode auth login`) and spends the person's usage, so it
+//! only runs with `CRAFT_E2E=1`:
 //!
 //! ```sh
 //! CRAFT_E2E=1 cargo test -p craft-anything-cli --test live_rebuild -- --nocapture

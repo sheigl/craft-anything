@@ -7,15 +7,11 @@
 
 pub mod clean_room;
 
-/// Tools an agent app may be told to approve on its own side (Codex's `approval_mode`), because
-/// we limit each one ourselves, so approving it there skips nothing: `rebuild_start` asks the
-/// person (`Effects::needs_consent`), and the asset tools run only when the person turned on
-/// generated assets for the project, within its budget, asking before going over it (#1464).
+/// Tools an agent app may be told to approve on its own side (an agent app's `approval_mode`),
+/// because we limit each one ourselves, so approving it there skips nothing: `rebuild_start` asks
+/// the person (`Effects::needs_consent`).
 /// Everything else keeps the app's own policy; a test in the AI crate checks each is registered.
-pub const AGENT_APP_PREAPPROVED_TOOLS: &[&str] = &["rebuild_start", ASSETS_SPENDING_TOOLS[0], ASSETS_SPENDING_TOOLS[1]];
-
-/// The tools that spend the person's money on generated assets, within the project's budget.
-pub const ASSETS_SPENDING_TOOLS: [&str; 2] = ["assets_image_generate", "assets_model_generate"];
+pub const AGENT_APP_PREAPPROVED_TOOLS: &[&str] = &["rebuild_start"];
 pub mod failure_log;
 pub mod feed;
 pub mod inbox;
@@ -123,20 +119,6 @@ pub struct Engine {
     pending: Mutex<Vec<(Option<std::path::PathBuf>, craft_anything_evidence::Evidence)>>,
     /// The engine this one works beside ([`Engine::for_a_run`]).
     app: Option<std::sync::Weak<Engine>>,
-    /// The asset keys this engine and the runs beside it spend from, once a run loaded them. Kept
-    /// outside every session's lock, so a key saved or removed through any of them reaches the rest
-    /// at their next tool call, and nobody waits for a busy session to say so (#943 review).
-    asset_keys: AssetKeysCell,
-}
-
-type AssetKeysCell = std::sync::Arc<KeysCell>;
-
-/// The asset keys in use, and a lock that loads take in turn, so the keychain is read outside
-/// the lock every tool call takes and a slow load still can't land after a newer one.
-#[derive(Default)]
-struct KeysCell {
-    loading: Mutex<()>,
-    keys: Mutex<Option<std::sync::Arc<tools::asset_tools::AssetKeys>>>,
 }
 
 /// A handle to the engine a tool runs in, for tools that start work which calls back into it (a
@@ -145,13 +127,7 @@ pub struct EngineRef(pub std::sync::Weak<Engine>);
 
 impl Engine {
     pub fn new(session: Session) -> Self {
-        Engine {
-            registry: Registry::with_all_tools(),
-            session: Mutex::new(session),
-            pending: Mutex::new(Vec::new()),
-            app: None,
-            asset_keys: AssetKeysCell::default(),
-        }
+        Engine { registry: Registry::with_all_tools(), session: Mutex::new(session), pending: Mutex::new(Vec::new()), app: None }
     }
 
     /// The engine as most apps use it: shared, with tools from higher layers (`extra`, e.g. the
@@ -170,13 +146,7 @@ impl Engine {
         std::sync::Arc::new_cyclic(|me| {
             let mut session = session;
             session.ext.insert(std::sync::Arc::new(EngineRef(me.clone())));
-            Engine {
-                registry: Registry::new(tools).with_runtime(runtime),
-                session: Mutex::new(session),
-                pending: Mutex::new(Vec::new()),
-                app: None,
-                asset_keys: AssetKeysCell::default(),
-            }
+            Engine { registry: Registry::new(tools).with_runtime(runtime), session: Mutex::new(session), pending: Mutex::new(Vec::new()), app: None }
         })
     }
 
@@ -187,33 +157,12 @@ impl Engine {
     /// saved settings) and catches up at its first tool call that finds this one free.
     pub fn for_a_run(self: &std::sync::Arc<Self>, busy: impl FnOnce() -> Session) -> std::sync::Arc<Engine> {
         let session = self.try_session().map(|s| s.for_a_run()).unwrap_or_else(busy);
-        let (registry, asset_keys) = (self.registry.clone(), self.asset_keys.clone());
+        let registry = self.registry.clone();
         std::sync::Arc::new_cyclic(|me| {
             let mut session = session;
             session.ext.insert(std::sync::Arc::new(EngineRef(me.clone())));
-            Engine { registry, session: Mutex::new(session), pending: Mutex::new(Vec::new()), app: Some(std::sync::Arc::downgrade(self)), asset_keys }
+            Engine { registry, session: Mutex::new(session), pending: Mutex::new(Vec::new()), app: Some(std::sync::Arc::downgrade(self)) }
         })
-    }
-
-    /// Load the asset keys this engine and the runs beside it spend from, and use them in
-    /// `session` (this engine's, which the caller holds). Loads take turns, so keys read before a
-    /// change can't land after it; tool calls don't wait for `read` (the keychain can be slow).
-    pub fn load_asset_keys(
-        &self,
-        session: &mut Session,
-        read: impl FnOnce() -> tools::asset_tools::AssetKeys,
-    ) -> std::sync::Arc<tools::asset_tools::AssetKeys> {
-        let turn = self.asset_keys.loading.lock().unwrap_or_else(PoisonError::into_inner);
-        turn.label("Read the asset keys");
-        let keys = std::sync::Arc::new(read());
-        *self.asset_keys.keys.lock().unwrap_or_else(PoisonError::into_inner) = Some(keys.clone());
-        session.ext.insert(keys.clone());
-        keys
-    }
-
-    /// A run here (or beside this engine) loaded asset keys.
-    pub fn asset_keys_loaded(&self) -> bool {
-        self.asset_keys.keys.lock().unwrap_or_else(PoisonError::into_inner).is_some()
     }
 
     /// The engine this one works beside, if it was made with [`Engine::for_a_run`].
@@ -367,9 +316,6 @@ impl Engine {
             Some(app) => app.try_session().map(|app| session.follow(&app)).is_some(),
             None => true,
         };
-        if let Some(keys) = self.asset_keys.keys.lock().unwrap_or_else(PoisonError::into_inner).clone() {
-            session.ext.insert(keys);
-        }
         if session.clean_room() && !clean_room::allows(spec.id) {
             return Err(clean_room::refusal(spec.id));
         }
@@ -484,13 +430,7 @@ mod tests {
         session.settings.engines.tools.chromium = Some(std::env::current_exe().unwrap());
         let mut specs = tools::all();
         specs.iter_mut().find(|s| s.id == tools::site_sign_in::SIGN_IN_TOOL).unwrap().run = run;
-        std::sync::Arc::new(Engine {
-            registry: Registry::new(specs),
-            session: Mutex::new(session),
-            pending: Mutex::new(Vec::new()),
-            app: None,
-            asset_keys: AssetKeysCell::default(),
-        })
+        std::sync::Arc::new(Engine { registry: Registry::new(specs), session: Mutex::new(session), pending: Mutex::new(Vec::new()), app: None })
     }
 
     #[test]
@@ -748,18 +688,15 @@ mod tests {
         assert!(app.session().ext.get::<InboxDir>().is_none(), "the app's session isn't pointed anywhere by them");
     }
 
-    /// What the person changes in the app reaches a run that's working: settings, a removed key,
-    /// and what they've allowed for its project.
+    /// What the person changes in the app reaches a run that's working: settings and what
+    /// they've allowed for its project.
     #[test]
     fn a_run_with_its_own_engine_takes_on_changes_made_in_the_app() {
         use crate::project::{Project, Purpose};
-        use crate::tools::asset_tools::AssetKeys;
         let d = tempfile::tempdir().unwrap();
         let project = Project::create(d.path(), "A", Purpose::default()).unwrap();
         let app = Engine::shared(crate::testing::session(), Vec::new());
         let run = app.for_a_run(crate::testing::session);
-        run.load_asset_keys(&mut run.session(), || AssetKeys([("fal".to_string(), "k-1".to_string())].into()));
-        assert!(app.asset_keys_loaded(), "the app's engine goes by them too");
         assert!(std::sync::Arc::ptr_eq(&run.app().unwrap(), &app));
         let (mut with_app, mut with_run) = (project.clone(), project);
         with_app.meta.allowed_tools.clear();
@@ -771,13 +708,11 @@ mod tests {
         {
             let mut s = app.session();
             s.settings.auto_mode = auto;
-            app.load_asset_keys(&mut s, AssetKeys::default);
             s.project.as_mut().unwrap().meta.allowed_tools.push("some_tool".into());
         }
         let _ = run.call("core_session_show", Value::Null, CallOptions::new(Caller::Cli));
         let s = run.session();
         assert_eq!(s.settings.auto_mode, auto);
-        assert_eq!(s.ext.get::<AssetKeys>().unwrap().get("fal"), None, "a removed key stops being spent");
         assert!(s.project.as_ref().unwrap().is_allowed("some_tool"));
     }
 

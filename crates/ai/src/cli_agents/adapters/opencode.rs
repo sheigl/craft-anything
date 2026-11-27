@@ -29,27 +29,7 @@ impl AgentAdapter for OpenCode {
         Ok(Some(("OPENCODE_CONFIG", path.to_string_lossy().into_owned())))
     }
 
-    /// The remote helper is the same `craft-anything-cli` the local check starts; a build must
-    /// not spend hours then find the remote helper missing. A missing program stops with the fix.
-    fn check_remote_tool_server(&self, host: &str, stop: &CancelToken) -> Result<(), ToolError> {
-        remote_check(host, Some(stop))
-    }
-
-    /// The config file is written on the remote host itself: one `ssh` invocation checks the
-    /// helper, writes the file atomically and keeps it private (piped `printf`, octal-escaped,
-    /// no interactive stdin). The private (`--standalone`) server reads it there.
-    fn remote_tool_server(&self, host: &str, mcp: &McpCommand, access: Access) -> Result<Option<(&'static str, String)>, ToolError> {
-        let content = config_content(mcp, access);
-        let name = config_name(&content);
-        let line = remote_prepare_line(&name, &content);
-        let output = ssh_run(host, &line, Duration::from_secs(30), None)?;
-        if !output.success {
-            return Err(remote_failure(host, &output));
-        }
-        Ok(Some(("OPENCODE_CONFIG", format!("~/.cache/craft-anything/{name}"))))
-    }
-
-    /// Discover enabled chat models and thinking variants from the selected local or SSH installation.
+    /// Discover enabled chat models and thinking variants from the selected installation.
     fn model_catalog(
         &self,
         config: &BackendConfig,
@@ -112,7 +92,7 @@ impl AgentAdapter for OpenCode {
     /// A turn stopped part-way stays `running` in OpenCode's storage, and its shared service picks
     /// it up the next time it starts and runs the builder's commands again (#1115, seen with 2.2.5).
     /// A private server deletes it without resuming it. Short: the turn waits for it before it ends.
-    fn discard_unfinished(&self, program: &str, id: &str, host: Option<&str>) -> Result<(), ToolError> {
+    fn discard_unfinished(&self, program: &str, id: &str) -> Result<(), ToolError> {
         // From the agent's output: one read as a flag would delete nothing, or something else.
         if id.is_empty() || id.starts_with('-') {
             return Err(ToolError::invalid(format!("OpenCode named its session {id:?}, which can't be passed to `opencode session delete`."))
@@ -120,14 +100,14 @@ impl AgentAdapter for OpenCode {
         }
         // With --standalone, as here: without it, the command may start the shared service, which resumes it.
         // Said for every failure (a time limit here isn't a setting the person can raise).
-        let on = host.map(|h| format!(" on {h}")).unwrap_or_default();
-        let by_hand = format!("Delete it yourself{on} with `opencode session delete --standalone {id}`, so OpenCode doesn't pick it up again.");
-        let args = ["session", "delete", "--standalone", id].map(String::from);
-        let proc = match host {
-            Some(h) => Process::new("ssh").args(crate::ssh::ssh_line_args(h, crate::cli_agents::remote_command(program, args.to_vec(), &[]))),
-            None => self.process(program).args(args),
-        };
-        let out = proc.timeout(std::time::Duration::from_secs(30)).stdout_cap(64 * 1024).run().map_err(|e| e.with_remediation(by_hand.clone()))?;
+        let by_hand = format!("Delete it yourself with `opencode session delete --standalone {id}`, so OpenCode doesn't pick it up again.");
+        let out = self
+            .process(program)
+            .args(["session", "delete", "--standalone", id].map(String::from))
+            .timeout(std::time::Duration::from_secs(30))
+            .stdout_cap(64 * 1024)
+            .run()
+            .map_err(|e| e.with_remediation(by_hand.clone()))?;
         if out.success || session_already_gone(&out) {
             // A session the person (or an earlier sweep) already deleted is gone: there is nothing
             // left to pick up, so the sweep has nothing to report (#1707).
@@ -191,13 +171,6 @@ impl AgentAdapter for OpenCode {
                 // output, so these components make the inclusive totals the feed records.
                 p.input_tokens = p.input_tokens.saturating_add(count("/input")).saturating_add(count("/cache/read")).saturating_add(count("/cache/write"));
                 p.output_tokens = p.output_tokens.saturating_add(count("/output")).saturating_add(count("/reasoning"));
-                if !p.cost_incomplete {
-                    p.cost_usd = part.get("cost").and_then(Value::as_f64).filter(|n| n.is_finite() && *n >= 0.0).and_then(|cost| {
-                        let total = p.cost_usd.unwrap_or(0.0) + cost;
-                        total.is_finite().then_some(total)
-                    });
-                    p.cost_incomplete = p.cost_usd.is_none();
-                }
             }
             Some("error") => {
                 let error = v.get("error").unwrap_or(&Value::Null);
@@ -231,13 +204,19 @@ fn record_rules() -> Vec<Value> {
 }
 
 /// The bytes of the `OPENCODE_CONFIG` file (local and remote runs use the same content): our
-/// tool server for `mcp`, and for a builder, [`record_rules`].
+/// tool server for `mcp`, no subagents, and for a builder, [`record_rules`].
+///
+/// Subagents are denied because a local model server answers one request at a time: OpenCode would
+/// start its own agents beside this one and ask the same model with each, making every turn slower
+/// (and a server that swaps models may unload the one in use). It keeps to its own tools instead.
 fn config_content(mcp: &McpCommand, access: Access) -> String {
     let command: Vec<&str> = std::iter::once(mcp.command.as_str()).chain(mcp.args.iter().map(String::as_str)).collect();
     let mut config = json!({"mcp": {MCP_NAME: {"type": "local", "command": command, "enabled": true}}});
+    let mut rules = vec![json!({"action": "subagent", "resource": "*", "effect": "deny"})];
     if matches!(access, Access::Build | Access::CleanRoomBuild) {
-        config["permissions"] = Value::Array(record_rules());
+        rules.extend(record_rules());
     }
+    config["permissions"] = Value::Array(rules);
     config.to_string()
 }
 
@@ -246,28 +225,6 @@ fn config_name(content: &str) -> String {
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     std::hash::Hash::hash(content, &mut hash);
     format!("craft-anything-opencode-{:016x}.json", std::hash::Hasher::finish(&hash))
-}
-
-/// Every byte as an octal escape for a POSIX `printf` format string, so no byte in `bytes` can
-/// end the quoted string; safe for any path in any locale.
-fn octal_escape(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 4);
-    for b in bytes {
-        out.push('\\');
-        out.push((((b / 64) & 7) + b'0') as char);
-        out.push((((b / 8) & 7) + b'0') as char);
-        out.push(((b & 7) + b'0') as char);
-    }
-    out
-}
-
-/// The remote shell line: the helper is on PATH, then the config file goes in atomically and
-/// private (`printf` with octal escapes; no byte ends the quoted string). One line, no input.
-fn remote_prepare_line(name: &str, content: &str) -> String {
-    let escaped = octal_escape(content.as_bytes());
-    format!(
-        "command -v craft-anything-cli >/dev/null && mkdir -p \"$HOME/.cache/craft-anything\" && printf '{escaped}' > \"$HOME/.cache/craft-anything/{name}.tmp.$$\" && chmod 600 \"$HOME/.cache/craft-anything/{name}.tmp.$$\" && mv \"$HOME/.cache/craft-anything/{name}.tmp.$$\" \"$HOME/.cache/craft-anything/{name}\""
-    )
 }
 
 /// OpenCode's JSON error carries the provider status and its own retry decision. In particular,
@@ -419,7 +376,6 @@ mod tests {
             matches!(events.as_slice(), [AgentEvent::TextDelta { text }, AgentEvent::ToolStarted { tool, .. }, AgentEvent::ToolFinished { ok:true, .. }] if text=="Built a page" && tool=="write")
         );
         assert_eq!((p.input_tokens, p.output_tokens), (15, 9));
-        assert_eq!(p.cost_usd, Some(0.03));
         assert!(p.session_id.is_none(), "the adapter does not pretend it can resume");
         let events = p.line(&json!({"type":"error","error":{"name":"APIError","data":{"message":"暂时失败","statusCode":429,"isRetryable":true}}}).to_string());
         assert!(matches!(events.as_slice(), [AgentEvent::Error { .. }]), "run_cli alone owns TurnDone");
@@ -447,47 +403,17 @@ mod tests {
     }
 
     #[test]
-    fn missing_invalid_and_overflowed_costs_stay_unknown_for_the_turn() {
-        let step = |cost| json!({"type":"step_finish","part":{"cost":cost,"tokens":{}}}).to_string();
-        for invalid in [Value::Null, json!(-1), json!("unknown")] {
-            for unknown_first in [true, false] {
-                let mut p = StreamParser::new(Arc::new(OpenCode));
-                let costs = if unknown_first { [invalid.clone(), json!(0.02)] } else { [json!(0.02), invalid.clone()] };
-                for cost in costs {
-                    p.line(&step(cost));
-                }
-                p.line(&step(json!(0.01)));
-                assert_eq!(p.cost_usd, None, "a later known step cannot fill an earlier gap");
-            }
-        }
-        for unknown_first in [true, false] {
-            let mut missing = StreamParser::new(Arc::new(OpenCode));
-            if !unknown_first {
-                missing.line(&step(json!(0.02)));
-            }
-            missing.line(r#"{"type":"step_finish","part":{"tokens":{}}}"#);
-            missing.line(&step(json!(0.01)));
-            assert_eq!(missing.cost_usd, None);
-        }
-        let mut overflow = StreamParser::new(Arc::new(OpenCode));
-        overflow.line(&step(json!(f64::MAX)));
-        overflow.line(&step(json!(f64::MAX)));
-        overflow.line(&step(json!(0)));
-        assert_eq!(overflow.cost_usd, None);
-        let mut zero = StreamParser::new(Arc::new(OpenCode));
-        zero.line(&step(json!(0)));
-        zero.line(&step(json!(0)));
-        assert_eq!(zero.cost_usd, Some(0.0), "an explicit zero is a known cost");
-    }
-
-    #[test]
     fn native_runs_get_the_tool_server_from_a_config_file() {
         let mcp = McpCommand { command: "craft-anything-cli".into(), args: vec!["mcp".into()], notes: None };
         let (var, path) = OpenCode.mcp_env(&mcp, Access::Build).unwrap().unwrap();
         assert_eq!(var, "OPENCODE_CONFIG");
         let v: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(v["mcp"][MCP_NAME]["command"], json!(["craft-anything-cli", "mcp"]));
-        assert!(v["permissions"].is_array(), "the file a builder is handed has the records fenced");
+        let rules = v["permissions"].as_array().expect("the file a builder is handed has its rules");
+        assert!(rules.iter().any(|r| r["action"] == "subagent" && r["effect"] == "deny"), "a local model is never asked by OpenCode's subagents");
+        assert!(rules.iter().any(|r| r["action"] == "edit"), "the builder's records are fenced");
+        let chat: Value = serde_json::from_str(&config_content(&mcp, Access::Analyse)).unwrap();
+        assert!(chat["permissions"].as_array().is_some_and(|r| r.iter().any(|r| r["action"] == "subagent")), "a chat run denies subagents too");
         let options = BackendOptions { cli_model: Some("test/model".into()), ..Default::default() };
         assert!(OpenCode.check_native_options(&options, None).is_ok());
     }
@@ -540,91 +466,13 @@ mod tests {
         for app in ["app/src/main.rs", "src/main.rs", "index.html", "checks/round-1/notes.md", "craft.json.bak", "inbox-ideas.md"] {
             assert_eq!(edit_effect(&rules, app), None, "{app}");
         }
-        // A chat or a question isn't a build: it gets the server alone, as before.
+        // A chat or a question isn't a build: it gets the server alone, as before, and no subagents.
         for access in [Access::Analyse, Access::CleanRoomAnalyse, Access::Question, Access::CleanRoomQuestion] {
-            assert_eq!(rules_for(access), None, "{access:?}");
+            let rules = rules_for(access).unwrap_or_else(|| panic!("{access:?} gets the subagent rule"));
+            assert_eq!(rules.len(), 1, "{access:?}: {rules:?}");
+            assert_eq!(rules[0]["action"], "subagent", "{access:?}");
+            assert_eq!(rules[0]["effect"], "deny", "{access:?}");
         }
-    }
-
-    #[test]
-    fn octal_escapes_every_byte() {
-        assert_eq!(octal_escape(&[]), "");
-        assert_eq!(octal_escape(&[0x41]), "\\101");
-        assert_eq!(octal_escape(&[0x00, 0x27, 0x5C]), "\\000\\047\\134");
-    }
-
-    /// Check private config creation and refusal without writes when the remote helper is absent.
-    #[test]
-    #[cfg(unix)]
-    fn the_remote_line_runs_on_a_posix_shell() {
-        use craft_anything_platform::process::Process;
-        use std::os::unix::fs::{PermissionsExt, symlink};
-
-        let root = tempfile::tempdir().unwrap();
-        let bin = root.path().join("bin");
-        let missing_bin = root.path().join("missing-bin");
-        std::fs::create_dir(&bin).unwrap();
-        std::fs::create_dir(&missing_bin).unwrap();
-        // A fake helper on PATH, so `command -v craft-anything-cli` succeeds or fails on purpose.
-        std::fs::write(bin.join("craft-anything-cli"), "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(bin.join("craft-anything-cli"), std::fs::Permissions::from_mode(0o755)).unwrap();
-        // Keep both paths isolated from any real helper installed on the test machine.
-        for utility in ["mkdir", "chmod", "mv"] {
-            let installed = craft_anything_platform::which(utility).unwrap();
-            let executable = installed.canonicalize().unwrap();
-            symlink(&executable, bin.join(utility)).unwrap();
-            symlink(&executable, missing_bin.join(utility)).unwrap();
-        }
-
-        let home = root.path().join("home");
-        let mcp = McpCommand { command: "craft-anything-cli".into(), args: vec!["mcp".into(), "--clean-room".into()], notes: None };
-        let content = config_content(&mcp, Access::Build);
-        let name = config_name(&content);
-        let line = remote_prepare_line(&name, &content);
-
-        let run = |path: &Path, home: &Path| {
-            Process::new("/bin/sh")
-                .args(["-c", &line])
-                .env_clear()
-                .env("HOME", home)
-                .env("PATH", path)
-                .timeout(Duration::from_secs(5))
-                .idle_timeout(Duration::from_secs(5))
-                .stdout_cap(4096)
-                .stderr_cap(4096)
-                .run()
-                .unwrap()
-        };
-        let ok = run(&bin, &home);
-        assert!(ok.success, "{}", ok.stderr_text());
-        let target = home.join(".cache/craft-anything").join(&name);
-        assert_eq!(std::fs::read(&target).unwrap(), content.as_bytes());
-        assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
-
-        // POSIX requires a nonzero lookup status, but shells differ on its exact value.
-        // A fresh home proves the failed lookup stops before any config directory or file is written.
-        let missing_home = root.path().join("missing-home");
-        let missing = run(&missing_bin, &missing_home);
-        assert!(!missing.success, "a missing helper must refuse setup");
-        assert!(missing.code.is_some(), "the shell must exit normally");
-        assert!(!missing_home.exists(), "a missing helper must not write anything");
-    }
-
-    #[test]
-    fn the_remote_line_needs_no_input_and_checks_the_helper_first() {
-        let mcp = McpCommand { command: "craft-anything-cli".into(), args: vec!["mcp".into()], notes: None };
-        let content = config_content(&mcp, Access::Build);
-        let name = config_name(&content);
-        let line = remote_prepare_line(&name, &content);
-        assert!(line.starts_with("command -v craft-anything-cli "), "{line}");
-        assert!(line.contains("mkdir -p \"$HOME/.cache/craft-anything\""), "{line}");
-        assert!(line.contains(&format!("\"$HOME/.cache/craft-anything/{name}\"")), "{line}");
-        assert!(line.contains("chmod 600"), "{line}");
-        assert!(!line.contains('\n'), "{line}");
-        // No byte in the content can end the printf format string: every octet is escaped.
-        let full_escaped = octal_escape(content.as_bytes());
-        assert_eq!(octal_escape("{}".as_bytes()), "\\173\\175");
-        assert!(line.contains(&format!("printf '{full_escaped}'")), "{line}");
     }
 
     /// OpenCode V2 (2.2.5) names the call `id`, beside a `partID`; V1 named it `callID`.
@@ -643,13 +491,13 @@ mod tests {
     #[test]
     fn a_session_id_that_reads_as_a_flag_is_refused_before_anything_runs() {
         // No such program: had it been started, the error would say it wasn't found.
-        for (id, host) in [("", None), ("-h", None), ("--all", Some("studio"))] {
-            let e = OpenCode.discard_unfinished("no-such-opencode-here", id, host).unwrap_err();
+        for id in ["", "-h", "--all"] {
+            let e = OpenCode.discard_unfinished("no-such-opencode-here", id).unwrap_err();
             assert_eq!(e.code, ErrorCode::BadInput, "{id:?}: {e:?}");
             assert!(e.remediation.unwrap_or_default().contains("--standalone"), "the manual command doesn't wake the shared service");
         }
         // A delete that couldn't run says how to do it by hand, not the process runner's own advice.
-        let e = OpenCode.discard_unfinished("no-such-opencode-here", "ses_1", None).unwrap_err();
+        let e = OpenCode.discard_unfinished("no-such-opencode-here", "ses_1").unwrap_err();
         assert_ne!(e.code, ErrorCode::BadInput, "{e:?}");
         assert!(e.remediation.as_deref().unwrap_or_default().contains("opencode session delete --standalone ses_1"), "{e:?}");
     }
@@ -692,14 +540,7 @@ mod tests {
     /// Extra model arguments work without a saved selection, but cannot override an explicit model or depth.
     #[test]
     fn extra_model_arguments_are_checked_only_for_explicit_selections() {
-        let config = BackendConfig {
-            name: "OpenCode".into(),
-            kind: crate::BackendKind::AgentCli,
-            model: "opencode".into(),
-            base_url: None,
-            ssh_host: None,
-            enabled: true,
-        };
+        let config = BackendConfig { name: "OpenCode".into(), kind: crate::BackendKind::AgentCli, model: "opencode".into(), base_url: None, enabled: true };
         for extra in [vec!["--model", "test/legacy"], vec!["--model=test/legacy"], vec!["-m", "test/legacy"], vec!["-mtest/legacy"]] {
             let options =
                 BackendOptions { command: Some("missing-test-opencode".into()), args: extra.iter().map(|s| s.to_string()).collect(), ..Default::default() };

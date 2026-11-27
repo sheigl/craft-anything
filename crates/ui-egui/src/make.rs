@@ -276,14 +276,11 @@ fn request_box(app: &mut CraftApp, ui: &mut Ui, hint: &str, attach: Option<&str>
     out.send
 }
 
-/// For a game: the engine it's built with, and whether the builder may generate its assets.
+/// For a game: the engine it's built with.
 fn engine_choices(app: &mut CraftApp, ui: &mut Ui) {
     if is_game(&app.kinds, &app.state.make) {
         ui.add_space(theme::space::LG);
         crate::engine_ui::build_with(app, ui);
-        ui.add_space(theme::space::LG);
-        let on = app.state.make.generate_assets;
-        crate::engine_ui::assets_toggle(app, ui, on);
     }
 }
 

@@ -11,7 +11,7 @@ use egui_kittest::kittest::{NodeT, Queryable};
 const TABS: [(SettingsTab, &str, &str); 7] = [
     (SettingsTab::General, "General", "Mode"),
     (SettingsTab::Engines, "Engines", "Clean room / Deep"),
-    (SettingsTab::Ai, "AI", "Claude"),
+    (SettingsTab::Ai, "AI", "Local"),
     (SettingsTab::Builds, "Builds", "Good enough"),
     (SettingsTab::Plugins, "Plugins", "No plugins yet."),
     (SettingsTab::Safety, "Safety", "Ask before running anything"),
@@ -71,7 +71,6 @@ fn settings_fits_and_remains_usable_in_each_viewport_and_language() {
         drafts_survive_resizing(mode, &mut failures);
         focused_tabs_survive_resizing(mode, &mut failures);
         server_model_choices_fit(mode, &mut failures);
-        translated_key_rows_fit(mode, &mut failures);
         repeated_errors_return_into_view(mode, &mut failures);
         settings_errors_have_one_visible_copy(mode, &mut failures);
         // The harness receives window points at native scale 1; egui's real zoom then halves
@@ -323,46 +322,6 @@ fn server_model_choices_fit(mode: Mode, failures: &mut Vec<String>) {
                 h.run_steps(3);
                 assert_eq!(h.state().server_form.model, long, "ellipsis must not change the saved model identifier");
                 assert_eq!(h.state().server_form.picked.as_ref().unwrap().1, long);
-            }
-        }
-    }
-}
-
-fn translated_key_rows_fit(mode: Mode, failures: &mut Vec<String>) {
-    for lang in ["en", "tr", "de"] {
-        for width in [360.0, 399.0, 400.0, 410.0, 430.0, 500.0] {
-            let app = demo::app(demo::engine(mode, true));
-            i18n::set_language(lang);
-            let mut first = true;
-            let mut h = Harness::builder().with_size(egui::vec2(width + 16.0, 500.0)).build_ui_state(
-                move |ui, app| {
-                    if first {
-                        CraftApp::setup_context(ui.ctx());
-                        first = false;
-                        return;
-                    }
-                    theme::apply(ui.ctx(), app.theme_kind());
-                    ui.set_width(width);
-                    let bounds = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(width, 480.0));
-                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("key-row-bounds"), bounds));
-                    craft_anything_ui_egui::engine_ui::assets_settings(app, ui);
-                },
-                app,
-            );
-            h.run_steps(4);
-            let bounds = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("key-row-bounds"))).unwrap();
-            let save = h.get_by_label(&i18n::tr("Save")).rect();
-            if !bounds.contains_rect(save) {
-                failures.push(format!("review/key/{lang}/{width}: Save {save:?} exceeds {bounds:?}"));
-            }
-            let key = h.get_by_label(&i18n::trf("{name} key", &[("name", "fal.ai")])).rect();
-            let required = key.width() + h.ctx.style_of(egui::Theme::Dark).spacing.item_spacing.x + save.width();
-            let horizontal = (save.center().y - key.center().y).abs() < 1.0;
-            if horizontal != (required <= width) {
-                failures.push(format!("review/key-fit/{lang}/{width}: horizontal={horizontal}, rendered row needs {required}"));
-            }
-            if width == 400.0 {
-                screenshot(&mut h, &format!("review-{lang}-key-400"));
             }
         }
     }
@@ -663,17 +622,13 @@ fn configured_model_choices_fit(mode: Mode, failures: &mut Vec<String>) {
     let mut h = harness(mode, egui::vec2(760.0, 520.0), 2.0, "en");
     h.state()
         .hub
-        .add_backend(
-            craft_anything_ai::BackendConfig {
-                name: "Box".into(),
-                kind: craft_anything_ai::BackendKind::OpenaiCompatible,
-                model: long.clone(),
-                base_url: Some("http://127.0.0.1:11434/v1".into()),
-                ssh_host: None,
-                enabled: true,
-            },
-            None,
-        )
+        .add_backend(craft_anything_ai::BackendConfig {
+            name: "Box".into(),
+            kind: craft_anything_ai::BackendKind::OpenaiCompatible,
+            model: long.clone(),
+            base_url: Some("http://127.0.0.1:11434/v1".into()),
+            enabled: true,
+        })
         .unwrap();
     h.state_mut().backends = h.state().hub.backends();
     h.state_mut().state.settings_tab = SettingsTab::Ai;

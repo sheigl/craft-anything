@@ -532,16 +532,8 @@ mod tests {
     fn a_tool_left_going_ends_with_the_turn() {
         let a = Activity::new(Vec::new());
         a.record(&started("Bash", json!({"command": "sleep 99"})));
-        a.record(&RunEvent::Agent(AgentEvent::TurnDone {
-            backend: "x".into(),
-            input_tokens: 1,
-            output_tokens: 2,
-            tokens_unknown: false,
-            cost_usd: Some(9.0),
-            cost_is_estimate: true,
-        }));
+        a.record(&RunEvent::Agent(AgentEvent::TurnDone { backend: "x".into(), input_tokens: 1, output_tokens: 2, tokens_unknown: false }));
         assert!(a.now().current.is_none());
-        assert!(!a.lines_in(0..9).iter().any(|l| l.text.contains('$') || l.text.contains("9.0")), "no cost it can't attribute");
     }
 
     #[test]
