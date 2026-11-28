@@ -14,8 +14,8 @@
 //! person or answered with "decide yourself", as the project chooses (`Manifest::questions`), else the app (`Settings::questions`,
 //! which follows Auto mode until the person picks).
 
-use crate::inbox::{Inbox, InboxDir, RequestKind};
-use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
+use crate::inbox::{Answer, Inbox, InboxDir, RequestKind};
+use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, empty_schema, parse_params, schema_of};
 use crate::workspace::{ActionKind, Approval, Questions, Workspace};
 use craft_anything_evidence::{ErrorCode, ToolError};
 use schemars::JsonSchema;
@@ -33,6 +33,12 @@ const WAIT: Duration = Duration::from_secs(30 * 60);
 /// The approval tool's id: coding agents are pointed at it as their permission prompt, and its
 /// value goes back bare (a protocol message, not a result).
 pub const APPROVE_TOOL: &str = "core_action_approve";
+
+/// The tool that lists what the inbox is waiting on, and the one that answers it. A front end
+/// outside this process (a browser on a phone) sees the person's questions through these two.
+pub const INBOX_SHOW_TOOL: &str = "core_inbox_show";
+/// The tool that answers one.
+pub const INBOX_ANSWER_TOOL: &str = "core_inbox_answer";
 
 pub fn specs() -> Vec<ToolSpec> {
     vec![
@@ -57,6 +63,28 @@ pub fn specs() -> Vec<ToolSpec> {
             requires: Requires::Nothing,
             input_schema: schema_of::<ApproveParams>,
             run: core_action_approve,
+        },
+        ToolSpec {
+            id: INBOX_SHOW_TOOL,
+            title: "Questions and approvals",
+            summary: "What is waiting for the person right now, oldest first: every question and approval posted to this session's inbox, each with its id, kind (question or approval), title, detail, suggested answers, whether a typed answer is accepted, and when it was asked. Also the activity lines the running work is writing, so a screen can show what a build is doing. Answer one with core_inbox_answer. Needs the server started with --inbox; without it this says so rather than showing an empty list.",
+            beginner: "See what the app is asking you and what the build is doing.",
+            toolset: Toolset::Core,
+            effects: Effects::READ_ONLY,
+            requires: Requires::Nothing,
+            input_schema: empty_schema,
+            run: core_inbox_show,
+        },
+        ToolSpec {
+            id: INBOX_ANSWER_TOOL,
+            title: "Answer a question or approval",
+            summary: "Answer what this session's inbox is waiting on: the id from core_inbox_show, then a choice and/or typed text for a question, or allow: true/false for an approval (always: true also allows that kind of action for the rest of the project). The answer reaches the waiting call at once. An approval needs allow - text alone is not an answer to it. Answering something that is no longer waiting is an error, never a silent success.",
+            beginner: "Answers the question or approval the app is waiting on.",
+            toolset: Toolset::Core,
+            effects: Effects::WRITES_FILESYSTEM.union(Effects::CHANGES_UI_STATE),
+            requires: Requires::Nothing,
+            input_schema: schema_of::<AnswerInboxParams>,
+            run: core_inbox_answer,
         },
     ]
 }
@@ -570,6 +598,81 @@ fn core_action_approve(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
         Ok(()) => ToolOutput::Value(json!({"behavior": "allow", "updatedInput": p.input})),
         Err(m) => ToolOutput::Value(json!({"behavior": "deny", "message": m})),
     })
+}
+
+// ---------------------------------------------------------------------------------------------
+// core_inbox_show / core_inbox_answer
+
+/// The session's inbox, or the plain reason this session cannot have questions at all. A front end
+/// must not read "no inbox" as "nothing is waiting".
+fn inbox_of(ctx: &Ctx<'_>) -> Result<Inbox, ToolError> {
+    inbox(ctx).ok_or_else(|| {
+        ToolError::new(ErrorCode::FeatureMissing, "This session has no inbox folder, so nothing can be waiting for the person here.")
+            .with_remediation("Start the server with --inbox <folder>: questions and approvals are posted there and answered from it.")
+    })
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AnswerInboxParams {
+    /// The question's or approval's id, from core_inbox_show.
+    pub id: String,
+    /// The chosen suggestion (questions).
+    #[serde(default)]
+    pub choice: Option<String>,
+    /// A typed answer (questions), or a reason (approvals).
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Allow the action (approvals).
+    #[serde(default)]
+    pub allow: Option<bool>,
+    /// Allow this kind of action for the rest of the project (approvals).
+    #[serde(default)]
+    pub always: bool,
+}
+
+/// What the person is being asked, and what the running work has said. `core_person_ask` and
+/// `core_action_approve` post here and wait; the desktop app shows the same list as cards.
+fn core_inbox_show(ctx: &mut Ctx<'_>, _params: Value) -> Result<ToolOutput, ToolError> {
+    let inbox = inbox_of(ctx)?;
+    let mut pending: Vec<Value> = Vec::new();
+    for r in inbox.pending() {
+        pending.push(serde_json::to_value(r).map_err(|e| ToolError::internal(e.to_string()))?);
+    }
+    let activity: Vec<Value> = crate::inbox::activity(inbox.dir()).into_iter().map(|(at, line)| json!({ "at": at, "line": line })).collect();
+    Ok(ToolOutput::Value(json!({
+        "inbox": inbox.dir(),
+        "pending": pending,
+        "pending_count": pending.len(),
+        "activity": activity,
+    })))
+}
+
+/// The person's answer to one of those. The waiting call reads it and carries on; nothing else has
+/// to be told.
+fn core_inbox_answer(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: AnswerInboxParams = parse_params(params)?;
+    let inbox = inbox_of(ctx)?;
+    // Taken before it's answered: the session that asked removes the request as soon as it reads.
+    let Some(request) = inbox.pending().into_iter().find(|r| r.id == p.id) else {
+        return Err(ToolError::new(ErrorCode::NotFound, format!("Nothing with id {} is waiting for an answer.", p.id))
+            .with_remediation("core_inbox_show lists what is waiting now; a question nobody answered within 30 minutes is withdrawn."));
+    };
+    // An approval answered without `allow` is not an answer: the waiting call reads no allow as a
+    // refusal, so a phone form that sent only text would refuse an action the person meant to
+    // allow, and report it as answered.
+    if request.kind == RequestKind::Approval && p.allow.is_none() {
+        return Err(ToolError::invalid(format!("{} is an approval: answer it with allow: true or allow: false.", p.id)));
+    }
+    let answer = Answer { choice: p.choice, text: p.text, allow: p.allow, always: p.always };
+    let shown = match answer.allow {
+        Some(true) if answer.always => "Always allowed".to_string(),
+        Some(true) => "Allowed".to_string(),
+        Some(false) => "Not allowed".to_string(),
+        None => answer.as_text(),
+    };
+    inbox.answer(&p.id, &answer)?;
+    Ok(ToolOutput::Value(json!({ "answered": p.id, "kind": request.kind, "shown": shown })))
 }
 
 /// Which kind an action the policy asks about is, for the project's choices
@@ -1469,6 +1572,85 @@ mod tests {
         e2.session().settings.auto_mode = false;
         let err = e2.call("core_person_ask", json!({"question": "Blue or red?"}), crate::CallOptions::new(crate::Caller::Mcp)).err().unwrap();
         assert!(err.remediation.unwrap_or_default().contains("sensible choice"));
+    }
+
+    /// A front end outside the process sees the person's questions through these two tools, and its
+    /// answer reaches the call that is waiting.
+    #[test]
+    fn the_inbox_tools_show_what_waits_and_answer_it() {
+        let (_d, w) = ws();
+        let e = std::sync::Arc::new(crate::Engine::new(crate::testing::session()));
+        e.session().settings.auto_mode = false; // so a question is asked, not decided for the person
+        let show = || e.call(INBOX_SHOW_TOOL, json!({}), crate::CallOptions::new(crate::Caller::Cli)).map(|o| o.to_json());
+        let answer = |p: serde_json::Value| e.call(INBOX_ANSWER_TOOL, p, crate::CallOptions::new(crate::Caller::Cli)).map(|o| o.to_json());
+
+        // With no inbox, the answer is a reason, not an empty list: "nothing is waiting" and
+        // "nothing can wait here" are different things to a screen that shows both.
+        let none = show().unwrap_err();
+        assert!(none.remediation.as_deref().unwrap_or_default().contains("--inbox"), "{none}");
+
+        e.set_inbox(w.inbox_dir());
+        let empty = show().unwrap();
+        assert_eq!(empty["result"]["inbox"], w.inbox_dir().display().to_string(), "it says where it looks");
+        assert_eq!(empty["result"]["pending"], json!([]));
+
+        // A question a builder asked in another thread arrives as a card with its choices.
+        let asker = {
+            let e = e.clone();
+            std::thread::spawn(move || {
+                e.call("core_person_ask", json!({"question": "Which name?", "choices": ["Alpha", "Beta"]}), crate::CallOptions::new(crate::Caller::Mcp))
+                    .unwrap()
+                    .to_json()
+            })
+        };
+        let shown = loop {
+            let s = show().unwrap();
+            if s["result"]["pending_count"].as_u64() == Some(1) {
+                break s;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let card = &shown["result"]["pending"][0];
+        assert_eq!(card["kind"], "question", "{card}");
+        assert_eq!(card["title"], "Which name?");
+        assert_eq!(card["choices"], json!(["Alpha", "Beta"]), "the buttons a phone shows");
+        let id = card["id"].as_str().unwrap().to_string();
+
+        // Text alone is not an answer to an approval. This is a question, so it is accepted here;
+        // the approval case is checked on a real approval below.
+        let answered = answer(json!({ "id": id, "choice": "Beta" })).unwrap();
+        assert_eq!(answered["result"]["answered"], id);
+        assert_eq!(answered["result"]["shown"], "Beta");
+        let reply = asker.join().unwrap();
+        assert_eq!(reply["result"]["answered"], true, "{reply}");
+        assert_eq!(reply["result"]["answer"], "Beta", "the builder gets the choice");
+
+        // Answered is gone, and answering it again is an error, never a second success.
+        assert_eq!(show().unwrap()["result"]["pending_count"], 0);
+        assert_eq!(answer(json!({ "id": id, "choice": "Alpha" })).unwrap_err().code, ErrorCode::NotFound);
+
+        // An approval needs allow: the waiting call reads no allow as a refusal, so a form that
+        // sent only text would refuse an action the person meant to allow and report it answered.
+        let approver = {
+            let e = e.clone();
+            std::thread::spawn(move || {
+                e.call("core_action_approve", json!({"tool_name": "Bash", "input": {"command": "git push"}}), crate::CallOptions::new(crate::Caller::Mcp))
+                    .unwrap()
+                    .to_json()
+            })
+        };
+        let approval_id = loop {
+            let s = show().unwrap();
+            if s["result"]["pending_count"].as_u64() == Some(1) {
+                break s["result"]["pending"][0]["id"].as_str().unwrap().to_string();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(show().unwrap()["result"]["pending"][0]["kind"], "approval");
+        assert_eq!(answer(json!({ "id": approval_id, "text": "looks fine" })).unwrap_err().code, ErrorCode::BadInput, "text is not allow");
+        let ok = answer(json!({ "id": approval_id, "allow": true })).unwrap();
+        assert_eq!(ok["result"]["shown"], "Allowed");
+        assert_eq!(approver.join().unwrap()["result"]["behavior"], "allow", "the OK reached the builder");
     }
 
     #[test]

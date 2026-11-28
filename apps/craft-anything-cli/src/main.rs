@@ -310,7 +310,7 @@ fn run(cli: Cli) -> u8 {
                 }
             };
             if let Some(dir) = inbox {
-                engine.session().ext.insert(Arc::new(craft_anything_engine::inbox::InboxDir(dir.clone())));
+                engine.set_inbox(dir.clone());
             }
             let mut opts = craft_anything_mcp::ServerOptions::from_env();
             // Share target metadata without reading original files in Clean room.
@@ -352,7 +352,7 @@ fn run(cli: Cli) -> u8 {
                 }
             };
             if let Some(dir) = inbox {
-                engine.session().ext.insert(Arc::new(craft_anything_engine::inbox::InboxDir(dir.clone())));
+                engine.set_inbox(dir.clone());
             }
             let mut opts = craft_anything_mcp::ServerOptions::from_env();
             opts.all_tools |= *all_tools;

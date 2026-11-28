@@ -28,6 +28,8 @@ pub const TOOLS: &[&str] = &[
     "core_unknown_verify",
     "core_person_ask",
     "core_action_approve",
+    "core_inbox_show",
+    "core_inbox_answer",
     "core_investigation_show",
     "core_brief_write",
     "core_plan_update",

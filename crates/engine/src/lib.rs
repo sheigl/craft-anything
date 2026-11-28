@@ -119,6 +119,9 @@ pub struct Engine {
     pending: Mutex<Vec<(Option<std::path::PathBuf>, craft_anything_evidence::Evidence)>>,
     /// The engine this one works beside ([`Engine::for_a_run`]).
     app: Option<std::sync::Weak<Engine>>,
+    /// The person's inbox, kept beside the session so `core_inbox_show` and `core_inbox_answer`
+    /// work while a call waiting for an answer holds the session ([`Engine::set_inbox`]).
+    inbox: Mutex<Option<std::sync::Arc<crate::inbox::InboxDir>>>,
 }
 
 /// A handle to the engine a tool runs in, for tools that start work which calls back into it (a
@@ -127,7 +130,7 @@ pub struct EngineRef(pub std::sync::Weak<Engine>);
 
 impl Engine {
     pub fn new(session: Session) -> Self {
-        Engine { registry: Registry::with_all_tools(), session: Mutex::new(session), pending: Mutex::new(Vec::new()), app: None }
+        Engine { registry: Registry::with_all_tools(), session: Mutex::new(session), pending: Mutex::new(Vec::new()), app: None, inbox: Mutex::new(None) }
     }
 
     /// The engine as most apps use it: shared, with tools from higher layers (`extra`, e.g. the
@@ -146,7 +149,13 @@ impl Engine {
         std::sync::Arc::new_cyclic(|me| {
             let mut session = session;
             session.ext.insert(std::sync::Arc::new(EngineRef(me.clone())));
-            Engine { registry: Registry::new(tools).with_runtime(runtime), session: Mutex::new(session), pending: Mutex::new(Vec::new()), app: None }
+            Engine {
+                registry: Registry::new(tools).with_runtime(runtime),
+                session: Mutex::new(session),
+                pending: Mutex::new(Vec::new()),
+                app: None,
+                inbox: Mutex::new(None),
+            }
         })
     }
 
@@ -158,10 +167,17 @@ impl Engine {
     pub fn for_a_run(self: &std::sync::Arc<Self>, busy: impl FnOnce() -> Session) -> std::sync::Arc<Engine> {
         let session = self.try_session().map(|s| s.for_a_run()).unwrap_or_else(busy);
         let registry = self.registry.clone();
+        let inbox = self.inbox.lock().unwrap_or_else(PoisonError::into_inner).clone();
         std::sync::Arc::new_cyclic(|me| {
             let mut session = session;
             session.ext.insert(std::sync::Arc::new(EngineRef(me.clone())));
-            Engine { registry, session: Mutex::new(session), pending: Mutex::new(Vec::new()), app: Some(std::sync::Arc::downgrade(self)) }
+            Engine {
+                registry,
+                session: Mutex::new(session),
+                pending: Mutex::new(Vec::new()),
+                app: Some(std::sync::Arc::downgrade(self)),
+                inbox: Mutex::new(inbox),
+            }
         })
     }
 
@@ -192,6 +208,18 @@ impl Engine {
         };
         self.settle(&mut session);
         Some(session)
+    }
+
+    /// Give this engine the person's inbox: questions and approvals are posted there by
+    /// `core_person_ask` and `core_action_approve`, and `core_inbox_show`/`core_inbox_answer` read
+    /// and answer them. Also put it on the session, where the asking tools look.
+    ///
+    /// Kept on the engine too because the person must be able to answer *while* the call that
+    /// asked waits: that call holds the session, and the answer cannot wait for it.
+    pub fn set_inbox(&self, dir: impl Into<std::path::PathBuf>) {
+        let dir = std::sync::Arc::new(crate::inbox::InboxDir(dir.into()));
+        *self.inbox.lock().unwrap_or_else(PoisonError::into_inner) = Some(dir.clone());
+        self.session().ext.insert(dir);
     }
 
     /// Take pending sign-in evidence into `session`'s ledger when it belongs to the project open
@@ -293,6 +321,26 @@ impl Engine {
         let spec = *self.registry.get(id).ok_or_else(|| {
             ToolError::invalid(format!("No tool named {id}")).with_remediation("List tools with `craft-anything-cli commands` or the command palette.")
         })?;
+        // The person's questions must be readable and answerable *while* the call that asked is
+        // waiting and holds the session: that wait is what an inbox is for. These two tools touch
+        // only the inbox folder, so they run on a session of their own and never wait for it.
+        if matches!(spec.id, tools::interaction_tools::INBOX_SHOW_TOOL | tools::interaction_tools::INBOX_ANSWER_TOOL) {
+            let dir = self.inbox.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            // Not this computer's folders: the two tools only look at the inbox in `ext`.
+            let mut alone = Session::new(Settings::default());
+            if let Some(dir) = dir {
+                alone.ext.insert(dir);
+            }
+            let params = tool::params_as_schema(&self.registry.input_schema(&spec), params);
+            let run = spec.run;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut ctx = Ctx { tool: spec.id, session: &mut alone, cancel: opts.cancel.clone(), progress: opts.progress, caller: opts.caller };
+                run(&mut ctx, params)
+            }));
+            // Nothing for the journal to read: the live session is the one waiting for this answer.
+            *journal_at = JournalAt::Project(None);
+            return Self::finished(spec.id, spec.title, result);
+        }
         // Stop works while waiting for the session, and a holder that looks stuck is an error here,
         // not a wait forever. Tools are long jobs: the label says so (they have their own deadlines).
         let cancel = opts.cancel.clone();
@@ -430,7 +478,13 @@ mod tests {
         session.settings.engines.tools.chromium = Some(std::env::current_exe().unwrap());
         let mut specs = tools::all();
         specs.iter_mut().find(|s| s.id == tools::site_sign_in::SIGN_IN_TOOL).unwrap().run = run;
-        std::sync::Arc::new(Engine { registry: Registry::new(specs), session: Mutex::new(session), pending: Mutex::new(Vec::new()), app: None })
+        std::sync::Arc::new(Engine {
+            registry: Registry::new(specs),
+            session: Mutex::new(session),
+            pending: Mutex::new(Vec::new()),
+            app: None,
+            inbox: Mutex::new(None),
+        })
     }
 
     #[test]
