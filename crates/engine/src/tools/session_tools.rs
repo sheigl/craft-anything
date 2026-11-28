@@ -59,6 +59,17 @@ pub fn specs() -> Vec<ToolSpec> {
             run: core_targets_list,
         },
         ToolSpec {
+            id: "core_session_view",
+            title: "Session snapshot",
+            summary: "One read for a front end to draw a whole screen from: open targets, the active one, Clean room or Deep mode, the newest evidence records, open questions, recorded findings, and the open project with the actions it allows. Targets report their size, never their bytes - read those with core_bytes_read. Paging by limit; a limit of 0 returns counts only.",
+            beginner: "See everything you have open and everything found so far, in one go.",
+            toolset: Toolset::Core,
+            effects: Effects::READ_ONLY,
+            requires: Requires::Nothing,
+            input_schema: schema_of::<ViewParams>,
+            run: core_session_view,
+        },
+        ToolSpec {
             id: "core_target_select",
             title: "Switch target",
             summary: "Make another open target the active one.",
@@ -280,6 +291,55 @@ fn core_session_show(ctx: &mut Ctx<'_>, _params: Value) -> Result<ToolOutput, To
 fn core_targets_list(ctx: &mut Ctx<'_>, _params: Value) -> Result<ToolOutput, ToolError> {
     let targets: Vec<Value> = ctx.session.targets().map(|t| target_json(&t.target)).collect();
     Ok(ToolOutput::Value(json!({"active": ctx.session.active_id(), "targets": targets})))
+}
+
+/// How much of the ledger and the open questions one snapshot carries.
+const VIEW_LEDGER_CAP: usize = 300;
+const VIEW_UNKNOWNS_CAP: usize = 500;
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ViewParams {
+    /// Newest evidence records to include, 1..=300 (default 300). 0 returns `evidence_records` only.
+    #[serde(default)]
+    pub ledger_limit: Option<usize>,
+    /// Open questions to include, 1..=500 (default 500). 0 returns `unknowns` only.
+    #[serde(default)]
+    pub unknowns_limit: Option<usize>,
+}
+
+/// The whole screen in one read: what a front end refreshes from, so it never needs the session
+/// itself. `core_session_show` answers "what's the state?" for an agent; this answers "redraw".
+fn core_session_view(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: ViewParams = parse_params(params)?;
+    let ledger_limit = p.ledger_limit.unwrap_or(VIEW_LEDGER_CAP).min(VIEW_LEDGER_CAP);
+    let unknowns_limit = p.unknowns_limit.unwrap_or(VIEW_UNKNOWNS_CAP).min(VIEW_UNKNOWNS_CAP);
+    let s = &*ctx.session;
+    let targets: Vec<Value> = s.targets().map(|t| target_json(&t.target)).collect();
+    let ledger: Vec<Value> = s.ledger().take(ledger_limit).map(|e| serde_json::to_value(e).unwrap_or(Value::Null)).collect();
+    let unknowns: Vec<Value> = s.unknowns().take(unknowns_limit).map(|u| serde_json::to_value(u).unwrap_or(Value::Null)).collect();
+    let investigation = crate::tools::investigation_tools::cached(s);
+    let project = s.project.as_ref().map(|p| {
+        json!({
+            "name": p.meta.name,
+            "path": p.root,
+            "purpose": p.meta.purpose,
+            "allows": p.meta.allowed_tools,
+        })
+    });
+    Ok(ToolOutput::Value(json!({
+        "targets": targets,
+        "active": s.active_id(),
+        "clean_room": s.clean_room(),
+        "evidence_records": s.ledger_len(),
+        "evidence_not_loaded": s.unloaded_evidence(),
+        "ledger": ledger,
+        "ledger_returned": ledger.len(),
+        "unknowns": s.unknowns().count(),
+        "unknown_list": unknowns,
+        "findings": investigation.findings,
+        "project": project,
+    })))
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -633,6 +693,40 @@ mod tests {
         e.call("core_target_close", json!(null), CallOptions::new(Caller::Cli)).unwrap();
         let st = e.call("core_session_show", json!({}), CallOptions::new(Caller::Cli)).unwrap().to_json();
         assert_eq!(st["result"]["open"], false);
+    }
+
+    #[test]
+    fn session_snapshot_pages_the_ledger_and_never_carries_target_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("a.bin");
+        std::fs::write(&f, b"\x7fELF\x02\x01\x01").unwrap();
+        let e = Engine::new(crate::testing::session());
+        e.call("core_target_open", json!({"path": f}), CallOptions::new(Caller::Cli)).unwrap();
+        e.call("core_target_triage", json!({}), CallOptions::new(Caller::Cli)).unwrap();
+        e.call("core_unknown_add", json!({"question": "Where is the main loop?", "severity": "medium"}), CallOptions::new(Caller::Cli)).unwrap();
+        let call = |params: serde_json::Value| e.call("core_session_view", params, CallOptions::new(Caller::Cli)).unwrap().to_json();
+        let len = |v: &serde_json::Value| v.as_array().map(Vec::len);
+
+        let full = call(json!({}));
+        let r = &full["result"];
+        assert_eq!(r["active"], r["targets"][0]["target_id"], "the open target is the active one");
+        assert_eq!(r["targets"][0]["bytes"], 7, "a target reports how big it is");
+        assert_eq!(r["clean_room"], false, "test sessions are in Deep mode");
+        let records = r["evidence_records"].as_u64().unwrap() as usize;
+        assert!(records >= 1, "triage leaves evidence to show");
+        assert_eq!(len(&r["ledger"]), Some(records), "the default read carries the ledger");
+        assert_eq!(len(&r["unknown_list"]), r["unknowns"].as_u64().map(|n| n as usize), "and the open questions");
+
+        // A front end that only needs counts asks for none, and the count still tells the truth.
+        let counts = call(json!({"ledger_limit": 0, "unknowns_limit": 0}));
+        assert_eq!(counts["result"]["ledger"], json!([]), "a limit of 0 returns no records");
+        assert_eq!(counts["result"]["evidence_records"], records, "and the total is unchanged");
+
+        // A limit is a page: the total keeps counting the whole ledger.
+        let page = call(json!({"ledger_limit": 1}));
+        assert_eq!(len(&page["result"]["ledger"]), Some(1));
+        assert_eq!(page["result"]["ledger_returned"], 1);
+        assert_eq!(page["result"]["evidence_records"], records, "the total is the whole ledger, not the page");
     }
 
     #[test]
