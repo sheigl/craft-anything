@@ -215,8 +215,11 @@ impl Write for SendFrames {
             self.pending.pop();
         }
         let line = std::mem::take(&mut self.pending);
+        // Text, not binary: the message is JSON, and a browser WebSocket hands a text frame to
+        // `onmessage` as a string, while a binary one arrives as a Blob to read asynchronously.
+        let text = String::from_utf8(line).map_err(|_| io::Error::new(ErrorKind::InvalidData, "a reply was not UTF-8"))?;
         let mut ws = self.ws.lock().map_err(|_| io::Error::new(ErrorKind::BrokenPipe, "the connection is gone"))?;
-        ws.send(Message::Binary(line.into())).map_err(|e| io::Error::new(ErrorKind::BrokenPipe, e.to_string()))?;
+        ws.send(Message::Text(text.into())).map_err(|e| io::Error::new(ErrorKind::BrokenPipe, e.to_string()))?;
         ws.flush().map_err(|e| io::Error::new(ErrorKind::BrokenPipe, e.to_string()))
     }
 }

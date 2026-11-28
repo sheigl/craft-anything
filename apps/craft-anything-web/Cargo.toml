@@ -19,8 +19,17 @@ craft-anything-evidence = { workspace = true }
 craft-anything-formats = { workspace = true }
 craft-anything-analysis = { workspace = true }
 egui = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }
+
+[features]
+## The native probe: `cargo run -p craft-anything-web --features probe -- ws://127.0.0.1:8770/mcp`
+## prints what the daemon has open, through the same client the browser runs.
+probe = ["dep:tungstenite"]
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tungstenite = { version = "0.30", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # `wgpu` pulls egui-wgpu's defaults: WebGPU plus the WebGL2 fallback.
@@ -29,4 +38,4 @@ eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit"] }
 rfd = { workspace = true }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
-web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlCanvasElement", "Location"] }
+web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlCanvasElement", "Location", "WebSocket", "MessageEvent", "CloseEvent", "Event"] }

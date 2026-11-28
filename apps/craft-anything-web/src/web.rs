@@ -1,6 +1,8 @@
-//! The browser shell: the eframe web runner and the file picker.
+//! The browser shell: the eframe web runner, the file picker, and the two pages.
 
+use crate::session_ui::SessionApp;
 use crate::viewer::{Inbox, Viewer};
+use crate::ws_web;
 use wasm_bindgen::JsCast as _;
 
 const CANVAS_ID: &str = "craft_anything_canvas";
@@ -33,11 +35,13 @@ pub fn start() {
                     if let Some(rs) = &cc.wgpu_render_state {
                         log::info!("craft-anything-web: wgpu backend {:?}", rs.adapter.get_info().backend);
                     }
-                    Viewer::setup(&cc.egui_ctx);
+                    crate::theme::setup(&cc.egui_ctx);
                     let inbox = Inbox::default();
                     let open = open_picker(inbox.clone(), cc.egui_ctx.clone());
                     let read_drop = read_dropped(inbox.clone(), cc.egui_ctx.clone());
-                    Ok(Box::new(Shell { viewer: Viewer::new(inbox, open, read_drop) }))
+                    let viewer = Viewer::new(inbox, open, read_drop);
+                    let session = SessionApp::new(daemon_url(), Box::new(ws_web::connect));
+                    Ok(Box::new(Shell { viewer, session, page: Page::Session }))
                 }),
             )
             .await;
@@ -48,6 +52,30 @@ pub fn start() {
             }
         }
     });
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Session,
+    File,
+}
+
+/// Where the daemon is: `?daemon=ws://host:port/mcp` when given, `ws://127.0.0.1:8770/mcp` on
+/// this computer, and otherwise the page's own origin (Tailscale Serve puts `/mcp` there).
+fn daemon_url() -> String {
+    if let Some(url) = query_value("daemon") {
+        return url;
+    }
+    let Some(location) = web_sys::window().map(|w| w.location()) else {
+        return "ws://127.0.0.1:8770/mcp".to_string();
+    };
+    let host = location.host().unwrap_or_default();
+    let local = host.starts_with("127.0.0.1") || host.starts_with("localhost") || host.starts_with("[::1]");
+    if local {
+        return "ws://127.0.0.1:8770/mcp".to_string();
+    }
+    let scheme = if location.protocol().ok().as_deref() == Some("https:") { "wss" } else { "ws" };
+    format!("{scheme}://{host}/mcp")
 }
 
 /// The Open button: the browser's file picker, read into memory, then handed to the next frame.
@@ -87,12 +115,29 @@ fn query() -> String {
     web_sys::window().and_then(|w| w.location().search().ok()).unwrap_or_default()
 }
 
+/// One value from the page's `?a=b&c=d`, with the few escapes a WebSocket address uses undone.
+fn query_value(key: &str) -> Option<String> {
+    let search = query();
+    search.trim_start_matches('?').split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == key).then(|| v.replace("%3A", ":").replace("%3a", ":").replace("%2F", "/").replace("%2f", "/"))
+    })
+}
+
 struct Shell {
     viewer: Viewer,
+    session: SessionApp,
+    page: Page,
 }
 
 impl eframe::App for Shell {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.viewer.ui(ui);
+        let switch = match self.page {
+            Page::Session => self.session.ui(ui).then_some(Page::File),
+            Page::File => self.viewer.ui(ui).then_some(Page::Session),
+        };
+        if let Some(page) = switch {
+            self.page = page;
+        }
     }
 }
