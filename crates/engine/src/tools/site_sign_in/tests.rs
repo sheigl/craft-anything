@@ -827,3 +827,27 @@ fn the_sign_in_window_runs_the_prepared_profile_with_saving_off() {
         snapshot(&saved_dir).into_iter().filter(|(p, _)| p.file_name().is_some_and(|n| is_credential_store(&n.to_string_lossy()))).map(|(p, _)| p).collect();
     assert!(stores.is_empty(), "credential stores were saved: {stores:?}");
 }
+
+/// A screen asks whether a site is signed in, and the answer follows what's stored.
+#[test]
+fn sign_in_show_follows_what_is_saved() {
+    let e = Engine::new(crate::testing::session());
+    let key = site_key("https://example.com").unwrap();
+    let show = || e.call(SIGN_IN_SHOW_TOOL, json!({"url": "https://example.com"}), CallOptions::new(Caller::Cli)).unwrap().to_json();
+
+    let none = show();
+    assert_eq!(none["result"]["site"], key, "the address picks the site, as sign-out does");
+    assert_eq!(none["result"]["saved"], false, "nothing is saved yet");
+
+    save_fixture(&e.session(), &key);
+    let some = show();
+    assert_eq!(some["result"]["saved"], true, "a record and a real profile make a complete sign-in");
+    assert!(some["result"]["saved_at"].as_u64().is_some_and(|t| t > 0), "and it says when");
+    assert!(!some["result"]["revision"].as_str().unwrap_or_default().is_empty(), "and which copy");
+
+    // Another site is untouched by this one, and asking changes nothing.
+    let other = e.call(SIGN_IN_SHOW_TOOL, json!({"url": "https://other.example"}), CallOptions::new(Caller::Cli)).unwrap().to_json();
+    assert_eq!(other["result"]["saved"], false, "exact host only");
+    assert_eq!(show()["result"]["saved"], true, "asking leaves the sign-in saved");
+    assert!(e.call(SIGN_IN_SHOW_TOOL, json!({"url": "https://../"}), CallOptions::new(Caller::Cli)).is_err(), "a bad address is refused");
+}

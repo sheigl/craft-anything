@@ -27,6 +27,8 @@ use std::time::{Duration, Instant};
 pub const SIGN_IN_TOOL: &str = "web_site_sign_in";
 /// The tool that deletes one.
 pub const SIGN_OUT_TOOL: &str = "web_site_sign_out";
+/// The tool that reports whether one is saved, changing nothing.
+pub const SIGN_IN_SHOW_TOOL: &str = "web_site_sign_in_show";
 
 /// Version of the `sign-in.json` record kept beside each saved profile.
 const RECORD_VERSION: u64 = 1;
@@ -67,6 +69,17 @@ pub fn specs() -> Vec<ToolSpec> {
             Requires::Nothing,
             schema_of::<SignOutParams>,
             web_site_sign_out,
+        ),
+        spec(
+            SIGN_IN_SHOW_TOOL,
+            "Show a website sign-in",
+            "Whether a sign-in is saved for a website, and when it was saved: an address on the site picks it (exact host and port), the same way web_site_sign_out does. Answers the site, `saved` (true when a complete sign-in is stored: its record and a real profile folder), `saved_at` in seconds since 1970, and a `revision` that changes on every save. Reads the record only. Cookies, stored values and passwords are never read, so there is nothing here to leak.",
+            "Check whether you already signed Craft Anything in to a site.",
+            Toolset::Browser,
+            Effects::READ_ONLY,
+            Requires::Nothing,
+            schema_of::<SignOutParams>,
+            web_site_sign_in_show,
         ),
     ]
 }
@@ -888,6 +901,25 @@ fn web_site_sign_out(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
         .location(Location::new("site", key))
         .build()?;
     Ok(ToolOutput::evidence(ev))
+}
+
+// ---------------------------------------------------------------------------------------------
+// web_site_sign_in_show
+
+/// What's saved for a site, asked without touching it: no site lock (nothing is written) and no
+/// evidence, because a screen asks this whenever it shows the site.
+fn web_site_sign_in_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: SignOutParams = parse_params(params)?;
+    let key = site_key(&p.url)?;
+    let Some(signed_in) = saved(&*ctx.session, &key) else {
+        return Ok(ToolOutput::Value(json!({ "site": key, "saved": false })));
+    };
+    Ok(ToolOutput::Value(json!({
+        "site": key,
+        "saved": true,
+        "saved_at": signed_in.saved_at,
+        "revision": signed_in.revision,
+    })))
 }
 
 #[cfg(test)]

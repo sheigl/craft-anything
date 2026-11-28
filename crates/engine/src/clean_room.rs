@@ -14,6 +14,7 @@ use craft_anything_evidence::{ErrorCode, ToolError};
 pub const TOOLS: &[&str] = &[
     // The session, its evidence and open questions, and the investigation memory.
     "core_session_show",
+    "core_session_view",
     "core_targets_list",
     "core_target_select",
     "core_target_close",
@@ -104,10 +105,12 @@ pub const TOOLS: &[&str] = &[
     "web_page_screenshot_take",
     "web_pixels_compare",
     "web_site_close",
-    // Signing in as yourself in a visible window, and forgetting that sign-in: still a user's view
-    // from outside (a policy call; drop these two lines to make them Deep-only).
+    // Signing in as yourself in a visible window, forgetting that sign-in, and asking whether one
+    // is saved: still a user's view from outside (a policy call; drop these three lines to make
+    // them Deep-only).
     "web_site_sign_in",
     "web_site_sign_out",
+    "web_site_sign_in_show",
     // Checks a script's form; it touches no target and starts no browser.
     "web_walkthrough_check",
     // A program watched from outside: its window, the controls on its screen, a recorded run.

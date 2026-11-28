@@ -70,6 +70,17 @@ pub fn specs() -> Vec<ToolSpec> {
             run: core_session_view,
         },
         ToolSpec {
+            id: "core_bytes_read",
+            title: "Read target bytes",
+            summary: "A page of a target's bytes, base64, for a hex view: an open target (the active one when omitted), a byte offset and a length of 1..=65536 (default 4096). Answers the page, its offset, the target's total size and the next offset. Reads no more of the target than the page asks for, and records no evidence.",
+            beginner: "Look at a target's raw bytes a page at a time, for a hex view.",
+            toolset: Toolset::Core,
+            effects: Effects::READ_ONLY.union(Effects::CARRIES_TARGET_CONTENT),
+            requires: Requires::Target,
+            input_schema: schema_of::<BytesParams>,
+            run: core_bytes_read,
+        },
+        ToolSpec {
             id: "core_target_select",
             title: "Switch target",
             summary: "Make another open target the active one.",
@@ -291,6 +302,55 @@ fn core_session_show(ctx: &mut Ctx<'_>, _params: Value) -> Result<ToolOutput, To
 fn core_targets_list(ctx: &mut Ctx<'_>, _params: Value) -> Result<ToolOutput, ToolError> {
     let targets: Vec<Value> = ctx.session.targets().map(|t| target_json(&t.target)).collect();
     Ok(ToolOutput::Value(json!({"active": ctx.session.active_id(), "targets": targets})))
+}
+
+/// How much of a target one hex page carries.
+const BYTES_PAGE: usize = 64 * 1024;
+const BYTES_DEFAULT: usize = 4096;
+
+fn default_bytes_length() -> usize {
+    BYTES_DEFAULT
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BytesParams {
+    /// Target to read; the active one when omitted.
+    #[serde(default)]
+    pub target_id: Option<String>,
+    /// First byte of the page, counted from 0.
+    #[serde(default)]
+    pub offset: u64,
+    /// Bytes to read (1 to 65536).
+    #[serde(default = "default_bytes_length")]
+    pub length: usize,
+}
+
+/// A page of a target's bytes. The snapshot counts bytes and this reads them, so a front end
+/// across a socket draws a hex view without ever being sent a whole binary.
+fn core_bytes_read(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: BytesParams = parse_params(params)?;
+    if !(1..=BYTES_PAGE).contains(&p.length) {
+        return Err(ToolError::invalid(format!("length is {}; give 1 to {BYTES_PAGE} bytes", p.length)));
+    }
+    let id = match p.target_id.as_deref() {
+        Some(id) => id.to_string(),
+        None => ctx.session.active_id().cloned().ok_or_else(|| ToolError::new(ErrorCode::NotFound, "Nothing is open"))?,
+    };
+    let open = ctx.session.target(&id).ok_or_else(|| ToolError::new(ErrorCode::NotFound, format!("No open target {id}")))?;
+    let all: &[u8] = &open.target.bytes;
+    let start = (p.offset as usize).min(all.len());
+    let end = start.saturating_add(p.length).min(all.len());
+    let page = &all[start..end];
+    Ok(ToolOutput::Value(json!({
+        "target_id": id,
+        "offset": start,
+        "bytes": crate::tools::web_common::b64_encode(page),
+        "returned": page.len(),
+        "total": all.len(),
+        "next": end,
+        "has_more": end < all.len(),
+    })))
 }
 
 /// How much of the ledger and the open questions one snapshot carries.
@@ -727,6 +787,38 @@ mod tests {
         assert_eq!(len(&page["result"]["ledger"]), Some(1));
         assert_eq!(page["result"]["ledger_returned"], 1);
         assert_eq!(page["result"]["evidence_records"], records, "the total is the whole ledger, not the page");
+    }
+
+    #[test]
+    fn bytes_read_pages_a_target_and_stops_at_its_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("a.bin");
+        let body: Vec<u8> = (0..=255u8).cycle().take(1000).collect();
+        std::fs::write(&f, &body).unwrap();
+        let e = Engine::new(crate::testing::session());
+        e.call("core_target_open", json!({"path": f}), CallOptions::new(Caller::Cli)).unwrap();
+        let read = |offset: u64, length: usize| {
+            e.call("core_bytes_read", json!({"offset": offset, "length": length}), CallOptions::new(Caller::Cli)).unwrap().to_json()
+        };
+
+        let first = read(0, 64);
+        assert_eq!(first["result"]["total"], body.len() as u64, "the target's size is the bound");
+        assert_eq!(first["result"]["returned"], 64);
+        assert_eq!(first["result"]["has_more"], true);
+
+        // Pages join up: the next one starts where this one ended.
+        let next = first["result"]["next"].as_u64().unwrap();
+        assert_eq!(next, 64);
+        assert_eq!(read(next, 64)["result"]["offset"], next);
+
+        // A page is the target's own bytes, and the last page says there is nothing after it.
+        let page = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, first["result"]["bytes"].as_str().unwrap()).unwrap();
+        assert_eq!(page, &body[..64]);
+        let last = read(992, 64);
+        assert_eq!(last["result"]["returned"], 8, "a page is cut to the target, not padded");
+        assert_eq!(last["result"]["has_more"], false);
+        assert_eq!(read(4096, 64)["result"]["returned"], 0, "past the end there is nothing to show");
+        assert!(e.call("core_bytes_read", json!({"offset": 0, "length": 0}), CallOptions::new(Caller::Cli)).is_err(), "an empty page is refused");
     }
 
     #[test]
