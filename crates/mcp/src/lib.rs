@@ -1,4 +1,5 @@
-//! The Craft Anything MCP server: newline-delimited JSON-RPC 2.0 over stdio.
+//! The Craft Anything MCP server: newline-delimited JSON-RPC 2.0 over stdio, and over WebSocket
+//! ([`ws`]) for a front end that runs in another process, such as a browser on a phone.
 //!
 //! - `tools/list` shows the Core toolset plus any toolsets the client enabled with the
 //!   `enable_toolset` meta-tool (`--all-tools` shows everything); enabling sends
@@ -16,6 +17,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod prompts;
+pub mod ws;
 
 use craft_anything_engine::tools::investigation_tools;
 use craft_anything_engine::{CallOptions, Caller, CancelToken, Consent, Effects, Engine, Progress, ToolOutput, Toolset};

@@ -61,6 +61,9 @@ sha2 = "0.10"
 hex = "0.4"
 bitflags = { version = "2", features = ["serde"] }
 schemars = "1"
+# The MCP server's WebSocket transport (the web front end). Sync, no async runtime; the handshake
+# features give the server side. TLS is not built in: it is the reverse proxy's job.
+tungstenite = "0.30"
 log = "0.4"
 toml = "0.9"
 eframe = { version = "0.36", default-features = false }

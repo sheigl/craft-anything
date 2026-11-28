@@ -75,6 +75,35 @@ pub enum Command {
         #[arg(long = "target")]
         targets: Vec<String>,
     },
+    /// Serve Craft Anything to a front end in another process: the MCP protocol over WebSocket.
+    Serve {
+        /// Address to listen on as `host:port`. Loopback by default, and a non-loopback host needs
+        /// `--allow-remote`: a server that runs tools on this computer must not wake up on a public
+        /// interface by accident.
+        #[arg(long, default_value = "127.0.0.1:8770")]
+        bind: String,
+        /// Accept a `--bind` host that isn't loopback. Reachable from your network, unencrypted:
+        /// put a reverse proxy with sign-in in front of it (Tailscale Serve does both).
+        #[arg(long)]
+        allow_remote: bool,
+        /// List every tool instead of the Essentials plus enabled toolsets.
+        #[arg(long)]
+        all_tools: bool,
+        /// Run in restricted mode for shared hosts: turn off machine-acting tools,
+        /// and turn off web and capture tools by default.
+        #[arg(long)]
+        restricted: bool,
+        /// Turn on web tools (web_site_open) in restricted mode.
+        #[arg(long)]
+        allow_web: bool,
+        /// Turn on capture tools (web_site_capture, web_page_states_capture) in restricted mode.
+        #[arg(long)]
+        allow_capture: bool,
+        /// A folder where questions and approvals for the person are posted (`core_person_ask`,
+        /// `core_action_approve`); the connected front end answers them.
+        #[arg(long)]
+        inbox: Option<PathBuf>,
+    },
     /// Connect Craft Anything to your coding-agent apps.
     Setup(setup_cmd::SetupArgs),
     /// Check the install, registrations, engines, AI backends and the MCP server.
@@ -251,6 +280,16 @@ pub fn interrupt_token() -> CancelToken {
     token
 }
 
+/// Whether `host:port` names only this computer, so a server on it can't be reached by anything else.
+/// A host that doesn't resolve is not loopback: the bind fails next, with the OS's own message.
+fn loopback_bind(bind: &str) -> bool {
+    use std::net::ToSocketAddrs;
+    match bind.to_socket_addrs() {
+        Ok(addrs) => addrs.collect::<Vec<_>>().iter().all(|a| a.ip().is_loopback()),
+        Err(_) => false,
+    }
+}
+
 fn run(cli: Cli) -> u8 {
     let f = cli.format();
     match &cli.command {
@@ -292,6 +331,39 @@ fn run(cli: Cli) -> u8 {
                 Ok(()) => 0,
                 Err(e) => {
                     eprintln!("craft-anything mcp: {e}");
+                    1
+                }
+            }
+        }
+        Command::Serve { bind, allow_remote, all_tools, restricted, allow_web, allow_capture, inbox } => {
+            if !*allow_remote && !loopback_bind(bind) {
+                eprintln!(
+                    "craft-anything serve: {bind} is not a loopback address, so every device that can reach it could run tools on this computer.\n\
+                     Serve on 127.0.0.1 and put a reverse proxy with sign-in in front of it (Tailscale Serve does both),\n\
+                     or pass --allow-remote if you mean it."
+                );
+                return 1;
+            }
+            let engine = match make_engine(cli.project.as_deref(), cli.deep_for_run()) {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("craft-anything serve: {}", e.message);
+                    return 1;
+                }
+            };
+            if let Some(dir) = inbox {
+                engine.session().ext.insert(Arc::new(craft_anything_engine::inbox::InboxDir(dir.clone())));
+            }
+            let mut opts = craft_anything_mcp::ServerOptions::from_env();
+            opts.all_tools |= *all_tools;
+            opts.restricted |= *restricted;
+            opts.allow_web |= *allow_web;
+            opts.allow_capture |= *allow_capture;
+            opts.allow_run = cli.allow_run;
+            match craft_anything_mcp::ws::serve_ws(engine, opts, bind) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("craft-anything serve: {e}");
                     1
                 }
             }
